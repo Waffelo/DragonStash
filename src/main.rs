@@ -1,4 +1,5 @@
 mod cache;
+mod embed;
 mod engine;
 mod grid;
 mod inspector;

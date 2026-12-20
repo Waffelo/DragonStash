@@ -44,6 +44,7 @@ pub fn rules(filters: &Options, files: &Options) -> Options {
         template: files.template.clone(),
         sample: files.sample,
         sidecar: files.sidecar,
+        embed: files.embed,
         ..filters.clone()
     }
 }
@@ -156,6 +157,27 @@ async fn run(
             failure.get_or_insert(e.context(a.source.clone()));
         }
         send(Event::Changed);
+    }
+    if files.embed && !stop.load(Ordering::Relaxed) {
+        send(Event::Stage("Checking tags in files".into()));
+        let last = std::cell::Cell::new(std::time::Instant::now());
+        let done = db
+            .embed(stop, |n| {
+                if last.get().elapsed().as_millis() > 250 {
+                    last.set(std::time::Instant::now());
+                    send(Event::Stage(format!(
+                        "Writing tags into files   ·   {}",
+                        crate::widgets::thousands(n)
+                    )));
+                }
+            })
+            .await;
+        match done {
+            Ok(n) => changed |= n > 0,
+            Err(e) => {
+                failure.get_or_insert(e.context("Tags could not be written"));
+            }
+        }
     }
     match failure {
         Some(e) => Err(e),

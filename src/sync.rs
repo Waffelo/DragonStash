@@ -81,6 +81,8 @@ pub struct Options {
     /// Leave provider tags as first downloaded.
     pub keep_tags: bool,
     pub sidecar: Sidecar,
+    /// Write tags into downloaded images.
+    pub embed: bool,
     pub sample: bool,
     pub rating: String,
     pub tags: String,
@@ -650,14 +652,14 @@ impl Library {
     }
     pub async fn repair(&self, p: &Provider, stop: &AtomicBool) -> Result<()> {
         self.writable()?;
-        let completed: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT id,filename,digest FROM transfers WHERE status='done' AND account=?",
+        let completed: Vec<(i64, String, String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT id,filename,digest,local_hash FROM transfers WHERE status='done' AND account=?",
         )
         .bind(&p.data.account)
         .fetch_all(&self.db)
         .await?;
         let front = self.front().await?;
-        for (id, name, digest) in completed {
+        for (id, name, digest, local) in completed {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -666,7 +668,7 @@ impl Library {
             let path = self.root.join(&name);
             let (next, msg) = if !path.try_exists()? {
                 (name, "Missing file queued for recovery")
-            } else if present(&path) && hex_digest(&path, p.session.is_some())? == digest {
+            } else if intact(&path, &digest, local.as_deref(), p.session.is_some())? {
                 continue;
             } else {
                 let ext = path
@@ -693,6 +695,74 @@ impl Library {
             .await?;
         }
         Ok(())
+    }
+
+    /// Write current tags into downloaded images whose block is missing or old.
+    /// Imported files are never changed. Returns how many were rewritten.
+    pub async fn embed(&self, stop: &AtomicBool, report: impl Fn(usize)) -> Result<usize> {
+        use sha2::{Digest, Sha256};
+        type Row = (i64, String, Vec<u8>, String, String, i64, String, String);
+        self.writable()?;
+        let (mut after, mut written) = (0, 0);
+        loop {
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT m.id,m.path,m.sha256,m.embedded,t.account,t.post_id,t.digest,
+                 (SELECT coalesce(json_group_array(json_array(category,name)),'[]') FROM
+                  (SELECT category,name FROM media_tags JOIN tags ON tags.id=tag_id
+                   WHERE media_id=m.id ORDER BY category,name))
+                 FROM media m JOIN transfers t ON t.id=
+                  (SELECT max(id) FROM transfers WHERE local_hash=m.sha256 AND status='done')
+                 WHERE m.id>? ORDER BY m.id LIMIT 256",
+            )
+            .bind(after)
+            .fetch_all(&self.db)
+            .await?;
+            let Some(last) = rows.last() else {
+                return Ok(written);
+            };
+            after = last.0;
+            for (id, name, hash, mark, account, post, checksum, tags) in rows {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(written);
+                }
+                let facts = crate::embed::Facts {
+                    tags: serde_json::from_str(&tags)?,
+                    post,
+                    link: account
+                        .starts_with("e621:")
+                        .then(|| format!("https://e621.net/posts/{post}")),
+                    checksum,
+                };
+                let next = format!("{:x}", Sha256::digest(facts.block(true)));
+                if next == mark {
+                    continue;
+                }
+                self.writable()?;
+                ensure!(valid_relative(Path::new(&name)), "Invalid stored path");
+                let path = self.root.join(&name);
+                if !present(&path) {
+                    continue;
+                }
+                let new = rewrite(&path, &facts, &hash)?;
+                let mut tx = self.db.begin().await?;
+                if let Some(new) = &new {
+                    sqlx::query("UPDATE transfers SET local_hash=? WHERE local_hash=?")
+                        .bind(new)
+                        .bind(&hash)
+                        .execute(&mut *tx)
+                        .await?;
+                    written += 1;
+                    report(written);
+                }
+                sqlx::query("UPDATE media SET sha256=?,embedded=? WHERE id=?")
+                    .bind(new.as_ref().unwrap_or(&hash))
+                    .bind(next)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+        }
     }
 
     pub async fn transfer(
@@ -733,25 +803,27 @@ impl Library {
             }
             self.writable()?;
             let result = async {
-                let existing: Option<String> = if p.session.is_some() {
-                    sqlx::query_scalar(
-                        "SELECT filename FROM transfers WHERE digest=? AND status='done' LIMIT 1",
+                let existing: Option<(String, Option<Vec<u8>>)> = if p.session.is_some() {
+                    sqlx::query_as(
+                        "SELECT filename,local_hash FROM transfers WHERE digest=? AND status='done' LIMIT 1",
                     )
                     .bind(&digest)
                     .fetch_optional(&self.db)
                     .await?
                 } else {
-                    sqlx::query_scalar("SELECT path FROM media WHERE lower(hex(sha256))=?")
+                    sqlx::query_as("SELECT path,sha256 FROM media WHERE lower(hex(sha256))=?1 OR sha256=(SELECT local_hash FROM transfers WHERE digest=?1 AND status='done' LIMIT 1) LIMIT 1")
                         .bind(&digest)
                         .fetch_optional(&self.db)
                         .await?
                 };
-                if let Some(other) = existing
+                let mut ready = None;
+                if let Some((other, local)) = existing
                     && valid_relative(Path::new(&other))
                 {
                     let path = self.root.join(&other);
-                    if present(&path) && hex_digest(&path, p.session.is_some())? == digest {
+                    if intact(&path, &digest, local.as_deref(), p.session.is_some())? {
                         name = other;
+                        ready = Some(path);
                     }
                 }
                 let folder = ensure_folder(&self.root, Path::new(&name))?;
@@ -769,11 +841,19 @@ impl Library {
                         speed: bytes as f64 / start.elapsed().as_secs_f64().max(0.001),
                     })
                 };
-                let path = copy_verified(&self.root, p, asset, &name, stop, &report).await?;
+                let path = match ready {
+                    Some(path) => path,
+                    None => copy_verified(&self.root, p, asset, &name, stop, &report).await?,
+                };
                 self.import(vec![path.clone()]).await?;
                 let hash = fingerprint(&path)?;
                 let mut tx = self.db.begin().await?;
                 refresh_tags(&mut tx,&hash,Some(post.normalized_tags()?)).await?;
+                // A fresh copy has no tag block yet.
+                sqlx::query("UPDATE media SET embedded='' WHERE sha256=?")
+                    .bind(&hash)
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query("UPDATE transfers SET local_hash=?,status='done',detail='',filename=? WHERE id=?")
                     .bind(hash).bind(&name).bind(id).execute(&mut *tx).await?;
                 tx.commit().await?;
@@ -802,6 +882,52 @@ impl Library {
         }
         Ok(())
     }
+}
+
+/// True if the file is what was downloaded, with or without our tag block.
+fn intact(path: &Path, digest: &str, local: Option<&[u8]>, remote: bool) -> Result<bool> {
+    if !present(path) {
+        return Ok(false);
+    }
+    if let Some(local) = local
+        && fingerprint(path)? == local
+    {
+        return Ok(true);
+    }
+    Ok(hex_digest(path, remote)? == digest)
+}
+/// Replace a file in one step and return its new hash. None leaves it alone,
+/// because it was edited, is damaged, or has a format without tags.
+fn rewrite(path: &Path, facts: &crate::embed::Facts, hash: &[u8]) -> Result<Option<Vec<u8>>> {
+    const LIMIT: u64 = 128 << 20;
+    let mut head = vec![];
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    (&mut file).take(12).read_to_end(&mut head)?;
+    if crate::embed::kind(&head).is_none() || meta.len() > LIMIT {
+        return Ok(None);
+    }
+    let mut data = head;
+    file.take(LIMIT).read_to_end(&mut data)?;
+    if fingerprint(path)? != hash {
+        // A crash after the last replacement leaves only the index behind.
+        return facts
+            .written_in(&data)
+            .then(|| fingerprint(path))
+            .transpose();
+    }
+    let Ok(new) = facts.write(&data) else {
+        return Ok(None);
+    };
+    let mut tmp = part(path.parent().context("Invalid output path")?)?;
+    tmp.write_all(&new)?;
+    let out = tmp.as_file();
+    out.set_permissions(meta.permissions())?;
+    out.set_modified(meta.modified()?)?;
+    out.sync_all()?;
+    let hash = fingerprint(tmp.path())?;
+    tmp.persist(path)?;
+    Ok(Some(hash))
 }
 
 fn transfer_state(result: &Result<()>, stop: &AtomicBool) -> &'static str {
@@ -1271,6 +1397,76 @@ mod tests {
         assert!(!item.missing && item.path == Path::new("A_B/6.png"));
         db.repair(&p, &stop).await?;
         assert_eq!(db.queue("done", 9).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn embedded_tags_follow_changes_and_pass_verification() -> Result<()> {
+        let (_source, mut p) = fixture()?;
+        let file = p.root.join("one.png");
+        let image =
+            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 40, 30)
+                .unwrap();
+        image.fill(0x123456ff);
+        image.savev(&file, "png", &[])?;
+        p.data.posts[0].original.size = file.metadata()?.len();
+        p.data.posts[0].original.checksum = hex_digest(&file, false)?;
+        // The same picture under a second post.
+        p.data.posts.push(Post {
+            id: 7,
+            ..p.data.posts[0].clone()
+        });
+        let dir = tempfile::tempdir()?;
+        let db = super::super::open(dir.path()).await?;
+        let (stop, o) = (AtomicBool::new(false), Options::default());
+        db.reconcile(&p, &o, &stop).await?;
+        let jobs = db.queue("", 9).await?;
+        db.hold(jobs[1].id).await?;
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        let own = dir.path().join("own.png");
+        image.fill(0x654321ff);
+        image.savev(&own, "png", &[])?;
+        let untouched = fs::read(&own)?;
+        db.import(vec![own.clone()]).await?;
+
+        let target = dir.path().join("6 - A_B.png");
+        let id = db.list().await?[0].id;
+        let tags = db.list().await?[0].tags.clone();
+        assert_eq!(db.embed(&stop, |_| {}).await?, 1);
+        assert!(tags.len() == 2 && db.list().await?[0].tags == tags);
+        let text = String::from_utf8_lossy(&fs::read(&target)?).into_owned();
+        assert!(text.contains("<dragonstash:Program>DragonStash<"));
+        assert!(text.contains("<rdf:li>sky</rdf:li>"));
+        assert_eq!(fs::read(&own)?, untouched);
+        assert_eq!(db.embed(&stop, |_| {}).await?, 0);
+        // Neither a check nor a second post downloads it again.
+        db.repair(&p, &stop).await?;
+        assert!(db.queue("queued", 9).await?.is_empty());
+        db.retry(Some(jobs[1].id)).await?;
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert_eq!(db.list().await?.len(), 2);
+        // New tags are written again, and the entry keeps its ID.
+        for post in &mut p.data.posts {
+            post.tags.insert("general".into(), vec!["sunset".into()]);
+        }
+        db.reconcile(&p, &o, &stop).await?;
+        assert_eq!(db.embed(&stop, |_| {}).await?, 1);
+        let text = String::from_utf8_lossy(&fs::read(&target)?).into_owned();
+        assert!(text.contains(">sunset<") && !text.contains(">sky<"));
+        let row = db.list().await?.remove(0);
+        assert!(row.id == id && !row.missing && row.post.is_some());
+        // A lost file comes back and gets its tags again.
+        fs::remove_file(&target)?;
+        assert!(db.restore_missing("test", &stop).await? > 0);
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert_eq!(db.embed(&stop, |_| {}).await?, 1);
+        assert_eq!(db.list().await?[0].id, id);
+        // Damage is still noticed.
+        let mut bytes = fs::read(&target)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&target, bytes)?;
+        db.repair(&p, &stop).await?;
+        assert!(!db.queue("queued", 9).await?.is_empty());
         Ok(())
     }
 

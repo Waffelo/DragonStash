@@ -596,6 +596,12 @@ impl Explorer {
         );
         row(
             &g,
+            "Write tags into images",
+            "Adds tags and the post link to downloaded images and GIFs, for other photo apps. The picture stays the same, but the file no longer matches its original checksum. The next sync includes files you already have.",
+            &toggle(c.files.embed, self.set(|c, v| c.files.embed = v)),
+        );
+        row(
+            &g,
             "Metadata",
             "The database is always searchable. JSON files are extra copies.",
             &choice(
