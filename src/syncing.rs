@@ -80,6 +80,16 @@ impl Explorer {
                         s.sync.stage.replace(text);
                         s.show_status();
                     }
+                    Event::Embedding(n, total) => {
+                        s.sync.progress.take();
+                        s.sync.part.set(Some(n as f64 / total.max(1) as f64));
+                        s.sync.stage.replace(format!(
+                            "Writing tags into files   ·   {} of {}",
+                            thousands(n),
+                            thousands(total)
+                        ));
+                        s.show_status();
+                    }
                     Event::Scan(n, total) => {
                         s.sync.part.set(total.map(|t| n as f64 / t.max(1) as f64));
                         s.sync.stage.replace(match total {

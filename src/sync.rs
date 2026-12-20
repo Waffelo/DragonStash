@@ -717,7 +717,7 @@ impl Library {
         &self,
         stop: &AtomicBool,
         only: Option<&[i64]>,
-        report: impl Fn(usize),
+        report: impl Fn((usize, usize)),
     ) -> Result<(usize, usize)> {
         use sha2::{Digest, Sha256};
         type Row = (
@@ -732,24 +732,42 @@ impl Library {
         );
         self.writable()?;
         let list = only.map(serde_json::to_string).transpose()?;
+        // Keep single-download writes indexed by media ID, even in a large stash.
+        let filter = if only.is_some() {
+            "m.id IN (SELECT value FROM json_each(?2))"
+        } else {
+            "?2 IS NULL AND t.id IS NOT NULL"
+        };
+        let total = match only {
+            Some(ids) => ids.len(),
+            None => {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM media m WHERE EXISTS
+                 (SELECT 1 FROM transfers WHERE local_hash=m.sha256 AND status='done')",
+                )
+                .fetch_one(&self.db)
+                .await? as usize
+            }
+        };
+        let mut processed = 0;
+        let query = format!(
+            "SELECT m.id,m.path,m.sha256,m.embedded,t.account,t.post_id,t.digest,
+             (SELECT coalesce(json_group_array(json_array(category,name)),'[]') FROM
+              (SELECT category,name FROM media_tags JOIN tags ON tags.id=tag_id
+               WHERE media_id=m.id AND category<>'personal' ORDER BY category,name))
+             FROM media m LEFT JOIN transfers t ON t.id=
+              (SELECT max(id) FROM transfers WHERE local_hash=m.sha256 AND status='done')
+             WHERE m.id>?1 AND {filter} ORDER BY m.id LIMIT 256"
+        );
         let (mut after, mut written, mut skipped) = (0, 0, 0);
         loop {
-            let rows: Vec<Row> = sqlx::query_as(
-                "SELECT m.id,m.path,m.sha256,m.embedded,t.account,t.post_id,t.digest,
-                 (SELECT coalesce(json_group_array(json_array(category,name)),'[]') FROM
-                  (SELECT category,name FROM media_tags JOIN tags ON tags.id=tag_id
-                   WHERE media_id=m.id ORDER BY category,name))
-                 FROM media m LEFT JOIN transfers t ON t.id=
-                  (SELECT max(id) FROM transfers WHERE local_hash=m.sha256 AND status='done')
-                 WHERE m.id>?1 AND ((?2 IS NULL AND t.id IS NOT NULL)
-                  OR m.id IN (SELECT value FROM json_each(?2)))
-                 ORDER BY m.id LIMIT 256",
-            )
-            .bind(after)
-            .bind(&list)
-            .fetch_all(&self.db)
-            .await?;
+            let rows: Vec<Row> = sqlx::query_as(&query)
+                .bind(after)
+                .bind(&list)
+                .fetch_all(&self.db)
+                .await?;
             let Some(last) = rows.last() else {
+                report((processed, total));
                 return Ok((written, skipped));
             };
             after = last.0;
@@ -757,6 +775,8 @@ impl Library {
                 if stop.load(Ordering::Relaxed) {
                     return Ok((written, skipped));
                 }
+                report((processed, total));
+                processed += 1;
                 let facts = crate::embed::Facts {
                     tags: serde_json::from_str(&tags)?,
                     post,
@@ -766,7 +786,13 @@ impl Library {
                         .map(|(_, post)| format!("https://e621.net/posts/{post}")),
                     checksum,
                 };
-                let next = format!("{:x}", Sha256::digest(facts.block(true)));
+                // Legacy video marks could mean "skipped" rather than "written".
+                let version = if super::kind(Path::new(&name)) == super::Kind::Video {
+                    "v1:"
+                } else {
+                    ""
+                };
+                let next = format!("{version}{:x}", Sha256::digest(facts.block(true)));
                 if next == mark && only.is_none() {
                     continue;
                 }
@@ -777,7 +803,10 @@ impl Library {
                     skipped += 1;
                     continue;
                 }
-                let new = rewrite(&path, &facts, &hash)?;
+                let Some(new) = rewrite(&path, &facts, &hash)? else {
+                    skipped += 1;
+                    continue;
+                };
                 let mut tx = self.db.begin().await?;
                 if next == mark {
                     // The trigger keeps tags only while this value changes.
@@ -786,23 +815,19 @@ impl Library {
                         .execute(&mut *tx)
                         .await?;
                 }
-                skipped += new.is_none() as usize;
-                if let Some(new) = &new {
-                    sqlx::query("UPDATE transfers SET local_hash=? WHERE local_hash=?")
-                        .bind(new)
-                        .bind(&hash)
-                        .execute(&mut *tx)
-                        .await?;
-                    written += 1;
-                    report(written);
-                }
+                sqlx::query("UPDATE transfers SET local_hash=? WHERE local_hash=?")
+                    .bind(&new)
+                    .bind(&hash)
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query("UPDATE media SET sha256=?,embedded=? WHERE id=?")
-                    .bind(new.as_ref().unwrap_or(&hash))
+                    .bind(&new)
                     .bind(next)
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
                 tx.commit().await?;
+                written += 1;
             }
         }
     }
@@ -904,6 +929,14 @@ impl Library {
             }
             .await;
             if result.is_ok() {
+                if o.embed {
+                    let media: Option<i64> = sqlx::query_scalar(
+                        "SELECT m.id FROM media m JOIN transfers t ON m.sha256=t.local_hash WHERE t.id=?",
+                    ).bind(id).fetch_optional(&self.db).await?;
+                    if let Some(media) = media {
+                        self.embed(stop, Some(&[media]), |_| {}).await?;
+                    }
+                }
                 continue;
             }
             let state = transfer_state(&result, stop);
@@ -1465,7 +1498,16 @@ mod tests {
         db.reconcile(&p, &o, &stop).await?;
         let jobs = db.queue("", 9).await?;
         db.hold(jobs[1].id).await?;
-        db.transfer(&p, &o, &stop, |_| {}).await?;
+        db.transfer(
+            &p,
+            &Options {
+                embed: true,
+                ..o.clone()
+            },
+            &stop,
+            |_| {},
+        )
+        .await?;
         let own = dir.path().join("own.png");
         image.fill(0x654321ff);
         image.savev(&own, "png", &[])?;
@@ -1479,7 +1521,15 @@ mod tests {
         let target = dir.path().join("6 - A_B.png");
         let id = db.list().await?[0].id;
         let tags = db.list().await?[0].tags.clone();
-        assert_eq!(db.embed(&stop, None, |_| {}).await?.0, 1);
+        assert!(crate::embed::read(&fs::read(&target)?)?.is_some());
+        let progress = std::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            db.embed(&stop, None, |p| progress.borrow_mut().push(p))
+                .await?
+                .0,
+            0
+        );
+        assert_eq!(progress.into_inner(), [(0, 1), (1, 1)]);
         assert!(tags.len() == 2 && db.list().await?[0].tags == tags);
         let text = String::from_utf8_lossy(&fs::read(&target)?).into_owned();
         assert!(text.contains("<dragonstash:Program>DragonStash<"));

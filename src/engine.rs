@@ -30,6 +30,7 @@ pub enum Task {
 }
 
 pub enum Event {
+    Embedding(usize, usize),
     /// A result worth telling the user.
     Note(String),
     Stage(String),
@@ -95,13 +96,10 @@ async fn embed(
 ) -> Result<(usize, usize)> {
     send(Event::Stage("Checking tags in files".into()));
     let last = std::cell::Cell::new(std::time::Instant::now());
-    db.embed(stop, only, |n| {
-        if last.get().elapsed().as_millis() > 250 {
+    db.embed(stop, only, |(n, total)| {
+        if n == 0 || n == total || last.get().elapsed().as_millis() > 100 {
             last.set(std::time::Instant::now());
-            send(Event::Stage(format!(
-                "Writing tags into files   ·   {}",
-                crate::widgets::thousands(n)
-            )));
+            send(Event::Embedding(n, total));
         }
     })
     .await
@@ -124,7 +122,7 @@ async fn run(
         let mut text = format!("Tags written into {}", files(written));
         if skipped > 0 {
             text += &format!(
-                ". {} skipped: videos, missing or untagged files cannot hold tags",
+                ". {} skipped (missing, changed, unsupported or untagged)",
                 files(skipped)
             );
         }
@@ -201,7 +199,14 @@ async fn run(
     if files.embed && !stop.load(Ordering::Relaxed) {
         let done = embed(&db, stop, None, send).await;
         match done {
-            Ok((n, _)) => changed |= n > 0,
+            Ok((n, skipped)) => {
+                changed |= n > 0;
+                if skipped > 0 {
+                    send(Event::Note(format!(
+                        "Metadata skipped for {skipped} file(s)"
+                    )));
+                }
+            }
             Err(e) => {
                 failure.get_or_insert(e.context("Tags could not be written"));
             }

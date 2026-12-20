@@ -138,7 +138,7 @@ impl Explorer {
         body.append(&status);
         let write = gtk::Button::with_label("Write tags into this file");
         write.set_halign(gtk::Align::Start);
-        write.set_visible(class != "good" && row.kind() != library::Kind::Video);
+        write.set_visible(class != "good");
         body.append(&write);
         if let Some(f) = found {
             let g = card(&body, "Details");
