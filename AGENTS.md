@@ -27,6 +27,7 @@ DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_l
 - `library.rs` storage and import. Children: `sync.rs` (favorites, queue, transfers), `provider.rs` (HTTP), `accounts.rs` (schedule, keyring), `organize.rs` (tags, notes, collections, backup, moves).
 - `engine.rs` background sync runs and `engine::with` for short database work. No GTK objects.
 - `main.rs` window and loading, `sidebar.rs`, `inspector.rs`, `grid.rs`, `viewer.rs`, `syncing.rs` (Downloads, Sync & accounts), `preferences.rs` (settings, theme, page), `widgets.rs` (icons, shared controls).
+- `live.rs` rows added or changed while the library is open. `setup.rs` first steps for an empty stash. `embed.rs` tags as XMP in image files.
 - `scheduler.rs`, `cache.rs`, `media.rs` preview pipeline. Add schema changes as a new file in `migrations/`.
 
 ## Rules

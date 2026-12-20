@@ -14,7 +14,7 @@ Choose a folder for your stash, then **Import files** from the main menu. Files 
 
 Search with `sky -rain`, `tag:sky`, `file:Summit`, `id:4821930`, `type:gif` or `rating:s`. Select several files with Ctrl or Shift to favorite, tag or collect them together. Right-click a file, collection or saved search for more actions. Favorites, personal tags, notes and collections are local and are never changed by a sync.
 
-Double-click or press Enter to open the viewer. **Preferences → Shortcuts** lists every key. **Preferences → Storage & files** has filename rules, reorganizing with a preview, backup and restore.
+Double-click or press Enter to open the viewer. **Preferences → Shortcuts** lists every key. **Preferences → Storage & files** has filename rules, reorganizing with a preview, backup and restore. It can also write tags into downloaded images for other photo apps.
 
 For a disposable demo, run these commands from the repository root.
 
@@ -52,7 +52,7 @@ Open **Sync & accounts** and choose **Add account**. To try it without an accoun
 python3 tools/fixtures.py "$(mktemp -d)/provider" --provider
 ```
 
-**Sync now** checks favorites and downloads new files. Quick syncs stop at known favorites. A full sync runs at least weekly and is the only one that marks posts as unfavorited. Local files are always kept. Schedules run while DragonStash is open. Interrupted downloads stay queued and continue where they stopped if the server allows it.
+**Sync now** checks favorites, restores missing files first and then downloads new ones. Quick syncs stop at known favorites. A full sync runs at least weekly and is the only one that marks posts as unfavorited. Local files are always kept. A file you delete by hand comes back while its post is still a favorite. Schedules run while DragonStash is open. Interrupted downloads stay queued and continue where they stopped if the server allows it.
 
 The e621 mode is experimental and has only been tested against mock responses. API keys are stored in the system keyring. Account requests are read-only and media requests carry no credentials. Archive only what you are allowed to, follow the [provider rules](https://e621.net/wiki_pages/2425), and use data exports for bulk research.
 

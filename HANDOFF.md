@@ -5,16 +5,22 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 ## State
 
 - M1 to M5 done. M6 features are in, release checks are not.
-- All commands in `AGENTS.md` pass: fmt, clippy, 52 unit tests, window test at 1x and 2x scale, plus `meson compile -C build`.
+- All commands in `AGENTS.md` pass: fmt, clippy, 55 unit tests, window test at 1x and 2x scale, plus `meson compile -C build`.
 - `.claude/worktrees/m5-m6` belongs to an older session with no code changes. This branch replaces it.
 - `design/reference/Compact/` and two PNGs beside it are the user's untracked files. Left uncommitted on purpose.
 
 ## Next, in order
 
-1. **Flatpak.** The user allowed installing `org.flatpak.Builder` and the GNOME 50 SDK (user installation). Build the manifest, then run the app off-screen. It needs direct folder access: a folder opened through the document portal is a FUSE mount, so `library::locations` would treat it as a network drive and ignore the index inside it. Check WebP and AVIF previews in the sandbox, which may lack `ffmpeg`.
+1. **Flatpak.** Builds with `flatpak run org.flatpak.Builder --user --force-clean --disable-rofiles-fuse build-flatpak flatpak/io.github.dragonstash.DragonStash.json`. The window test passed inside the installed package. Test only installed builds, since GNOME's image loader fails without an app ID. Installed apps always keep their cache in `~/.var/app`. Still open: AVIF, the keyring and file dialogs in the sandbox, offline crate sources and a homepage for Flathub.
 2. **Live e621.** The user confirmed sync, profile picture and favorite total. Animated GIF pictures are only tested against mocks.
 3. **Manual pass.** The user confirmed restore, moves and panel dragging. A real screen reader is untested. The window test checks names and Tab access on pages, not in dialogs or popovers.
 4. **Slow disks** are unmeasured. `media_costs` in `smoke.rs` measures large images and long videos, see the plan's Progress entry.
+
+## How things work
+
+- **Live rows** (`live.rs`): new files join the grid during a sync. If the user is scrolled down or in the viewer they are held back behind a button. Reloads edit rows in place, so the view never jumps.
+- **Missing files**: every sync calls `restore_missing`, which queues lost files ahead of new favorites.
+- **Tags in files** (`embed.rs`, off by default): a pass after each sync writes XMP into downloaded PNG, JPEG, WebP and GIF files. `media.sha256` and `transfers.local_hash` follow the new bytes, `transfers.digest` stays the provider's checksum. Personal tags are not written. `exiv2` reads PNG, JPEG and WebP back. GIF was only checked for unchanged frames.
 
 ## Known gaps
 
