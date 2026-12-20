@@ -620,8 +620,8 @@ impl Explorer {
         );
         row(
             &g,
-            "Write tags into images",
-            "Adds tags and the post link to downloaded images and GIFs, for other photo apps. The picture stays the same, but the file no longer matches its original checksum. Starts now with the files you have and continues with every download.",
+            "Write tags into files",
+            "Adds tags and the post link to JPEG, PNG, WebP, GIF, MP4 and WebM files up to 128 MiB. The media stays the same, but the file checksum changes. Applies to existing files and future downloads.",
             &toggle(c.files.embed, {
                 let s = self.clone();
                 move |on| {
@@ -1119,10 +1119,11 @@ fn shortcuts() -> gtk::ScrolledWindow {
         (
             "Viewer",
             &[
-                ("Previous and next", "← →"),
-                ("Play or pause", "Click or Space"),
+                ("Previous and next", "A / D or ← / →"),
+                ("Toggle playback", "Space or click"),
                 ("Skip 5 seconds", "Shift ← →"),
-                ("Volume, mute", "↑ ↓, M"),
+                ("Volume up and down", "W / S or ↑ / ↓"),
+                ("Toggle mute", "M"),
                 ("Fit", "0"),
                 ("Actual size", "1"),
                 ("Zoom", "+ −"),
