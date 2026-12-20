@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_7"] }
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread","macros","time","net"] }
+tokio = { version = "1", features = ["rt-multi-thread","macros","time","net","sync"] }
 async-channel = "2"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite","runtime-tokio","migrate","macros"] }
 sha2 = "0.10"

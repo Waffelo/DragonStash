@@ -170,8 +170,22 @@ fn push(tokens: &mut Vec<String>, token: String) {
     tokens.push(token);
 }
 
+/// Tag groups in the order they are shown.
+pub const GROUPS: [&str; 10] = [
+    "personal",
+    "artist",
+    "contributor",
+    "character",
+    "copyright",
+    "species",
+    "general",
+    "lore",
+    "meta",
+    "invalid",
+];
+
 /// Small rectangle with its category color along the left edge.
-fn chip_class(w: &impl IsA<gtk::Widget>, group: &str) {
+pub fn chip_class(w: &impl IsA<gtk::Widget>, group: &str) {
     w.add_css_class("tag-chip");
     w.add_css_class(&format!("tag-{group}"));
 }
@@ -360,19 +374,7 @@ impl Search {
         clear(&self.tags);
         let Some(item) = item else { return };
         let counts = self.counts.borrow();
-        const ORDER: [&str; 10] = [
-            "personal",
-            "artist",
-            "contributor",
-            "character",
-            "copyright",
-            "species",
-            "general",
-            "lore",
-            "meta",
-            "invalid",
-        ];
-        for group in ORDER {
+        for group in GROUPS {
             let names: Vec<_> = item
                 .tags
                 .iter()

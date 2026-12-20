@@ -278,6 +278,24 @@ fn start(
     }
 }
 
+/// Looping playback with sound, for a post opened on e621.
+pub fn listen(
+    path: PathBuf,
+    picture: &gtk::Picture,
+    hardware: bool,
+    volume: u32,
+    failed: impl Fn(String) + 'static,
+) -> Hover {
+    let player = playback(path, picture, hardware, false, 1080, failed);
+    player.clock.volume.store(volume as u64, Ordering::Relaxed);
+    player
+}
+impl Hover {
+    /// Pause or continue. Returns true if it plays now.
+    pub fn toggle(&self) -> bool {
+        self.paused.fetch_xor(true, Ordering::Relaxed)
+    }
+}
 pub fn hover(path: PathBuf, picture: &gtk::Picture, hardware: bool) -> Hover {
     playback(path, picture, hardware, true, 512, |_| {})
 }

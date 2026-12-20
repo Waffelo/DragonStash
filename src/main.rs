@@ -7,6 +7,7 @@ mod library;
 mod live;
 mod media;
 mod metadata;
+mod online;
 mod preferences;
 mod scheduler;
 mod search;
@@ -41,6 +42,7 @@ impl std::ops::Deref for Explorer {
 struct Groups {
     collections: Vec<library::organize::Named>,
     searches: Vec<library::organize::Named>,
+    pools: Vec<library::sync::remote::Pool>,
     accounts: Vec<library::accounts::Account>,
     history: Vec<library::sync::Run>,
     waiting: i64,
@@ -76,6 +78,7 @@ struct State {
     notices: Cell<u32>,
     narrow: Cell<bool>,
     live: live::Live,
+    site: online::Site,
 }
 fn item(o: &glib::Object) -> Item {
     o.downcast_ref::<glib::BoxedAnyObject>()
@@ -112,6 +115,7 @@ async fn groups(db: &library::Library, root: &std::path::Path) -> anyhow::Result
         avatars: avatars(db, &accounts),
         collections: db.collections().await?,
         searches: db.searches().await?,
+        pools: db.pools().await?,
         accounts,
         history: db.history(50).await?,
         waiting: counts.iter().filter(|c| c.0 != "done").map(|c| c.1).sum(),
@@ -304,6 +308,16 @@ impl Explorer {
         }
     }
 
+    /// Position of each post while a downloaded pool is open.
+    fn reading(&self) -> Option<std::collections::HashMap<i64, usize>> {
+        let Page::Library(View::Pool(id)) = self.page.get() else {
+            return None;
+        };
+        let groups = self.groups.borrow();
+        let pool = groups.pools.iter().find(|p| p.id == id);
+        let posts = pool.map_or(&[][..], |p| &p.post_ids);
+        Some(posts.iter().enumerate().map(|(i, id)| (*id, i)).collect())
+    }
     fn filter(&self) {
         self.release();
         self.reset_generation();
@@ -313,12 +327,17 @@ impl Explorer {
             _ => View::All,
         };
         let now = library::organize::now();
+        let reading = self.reading();
         self.filter.set_filter_func(move |obj| {
             let row = obj
                 .downcast_ref::<glib::BoxedAnyObject>()
                 .unwrap()
                 .borrow::<Item>();
-            view.accepts(&row, now) && matches(&row)
+            let inside = match &reading {
+                Some(order) => row.post.as_ref().is_some_and(|p| order.contains_key(&p.id)),
+                None => view.accepts(&row, now),
+            };
+            inside && matches(&row)
         });
         self.select_first();
         self.visibility();
@@ -334,6 +353,7 @@ impl Explorer {
         self.release();
         let random = self.page.get() == Page::Library(View::Random);
         let (sort, seed) = (self.settings.borrow().sort, self.seed.get() as u64);
+        let reading = self.reading();
         let mix = move |id: i64| {
             (id as u64 ^ seed)
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -345,6 +365,10 @@ impl Explorer {
                 let a = a.downcast_ref::<glib::BoxedAnyObject>().unwrap();
                 let b = b.downcast_ref::<glib::BoxedAnyObject>().unwrap();
                 let (a, b) = (a.borrow::<Item>(), b.borrow::<Item>());
+                if let Some(order) = &reading {
+                    let place = |r: &Item| r.post.as_ref().and_then(|p| order.get(&p.id));
+                    return place(&a).cmp(&place(&b)).into();
+                }
                 if random {
                     return mix(a.id).cmp(&mix(b.id)).into();
                 }
@@ -800,6 +824,9 @@ impl Explorer {
         let viewing = self.viewer.borrow().clone();
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let key = if control { key.to_lower() } else { key };
+        if let Some(used) = self.online_key(key, control, typing) {
+            return used;
+        }
         let flip = |id: &str| {
             let b = self.get::<gtk::ToggleButton>(id);
             b.set_active(!b.is_active());
@@ -1221,6 +1248,7 @@ fn show(app: Option<&adw::Application>) -> Explorer {
         notices: Cell::new(0),
         narrow: Cell::new(false),
         live: Default::default(),
+        site: Default::default(),
     }));
     let s = explorer.clone();
     glib::spawn_future_local(async move {

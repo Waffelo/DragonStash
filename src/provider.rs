@@ -1,8 +1,11 @@
-//! Read-only HTTP. API credentials are only applied to the fixed API endpoint.
+//! HTTP for syncing, which only reads. API credentials are only applied to the fixed API endpoint.
 //! The caller owns a dedicated worker and a current-thread Tokio runtime.
 use super::*;
 use reqwest::{Client, StatusCode, Url, header};
 use std::time::{Duration, Instant, SystemTime};
+
+#[path = "remote.rs"]
+pub mod remote;
 
 static NEXT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
@@ -23,11 +26,26 @@ struct Record {
     stats: Stats,
     #[serde(default)]
     created_at: Option<String>,
+    #[serde(default)]
+    uploader_name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    pools: Vec<i64>,
 }
 #[derive(Deserialize)]
 struct Files {
     meta: Meta,
     original: Original,
+    #[serde(default)]
+    preview: Option<Picture>,
+    #[serde(default)]
+    sample: Option<Picture>,
+}
+#[derive(Deserialize)]
+struct Picture {
+    #[serde(default)]
+    jpg: Option<String>,
 }
 #[derive(Deserialize)]
 struct Meta {
@@ -37,14 +55,60 @@ struct Meta {
 #[derive(Deserialize)]
 struct Original {
     url: Option<String>,
+    #[serde(default)]
+    width: Option<i64>,
+    #[serde(default)]
+    height: Option<i64>,
 }
 #[derive(Deserialize)]
 struct Stats {
     score: Score,
+    #[serde(default)]
+    fav_count: i64,
+    #[serde(default)]
+    is_favorited: Option<bool>,
+    #[serde(default)]
+    vote: Option<i64>,
 }
 #[derive(Deserialize)]
 struct Score {
     total: i64,
+    #[serde(default)]
+    up: i64,
+    #[serde(default)]
+    down: i64,
+}
+impl Record {
+    fn post(&self) -> Result<Post> {
+        let url = self.files.original.url.clone().unwrap_or_default();
+        let digest = self.files.meta.md5.clone().unwrap_or_default();
+        let size = self.files.meta.size.unwrap_or_default();
+        // Deleted posts have no file. Flash and other formats the app
+        // cannot open are recorded without stopping the scan.
+        let unavailable = url.is_empty() || digest.is_empty() || size == 0 || !supported(&url);
+        if !unavailable {
+            check_url(&url)?;
+            ensure!(
+                digest.len() == 32 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+                "Invalid checksum"
+            );
+            ensure!((1..=8_589_934_592).contains(&size), "Unsupported file size");
+        }
+        Ok(Post {
+            id: self.id,
+            rating: self.rating.clone(),
+            tags: self.tags.clone(),
+            original: Asset {
+                name: url,
+                size,
+                checksum: digest,
+            },
+            sample: None,
+            score: Some(self.stats.score.total),
+            created: self.created_at.clone(),
+            unavailable,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -323,36 +387,7 @@ impl ClientSession {
                     r.id > 0 && seen.insert(r.id),
                     "Favorites changed during pagination. Retry the full scan."
                 );
-                let Files { meta, original } = r.files;
-                let url = original.url.unwrap_or_default();
-                let digest = meta.md5.unwrap_or_default();
-                let size = meta.size.unwrap_or_default();
-                // Deleted posts have no file. Flash and other formats the app
-                // cannot open are recorded without stopping the scan.
-                let unavailable =
-                    url.is_empty() || digest.is_empty() || size == 0 || !supported(&url);
-                if !unavailable {
-                    check_url(&url)?;
-                    ensure!(
-                        digest.len() == 32 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
-                        "Invalid checksum"
-                    );
-                    ensure!((1..=8_589_934_592).contains(&size), "Unsupported file size");
-                }
-                posts.push(Post {
-                    id: r.id,
-                    rating: r.rating,
-                    tags: r.tags,
-                    original: Asset {
-                        name: url,
-                        size,
-                        checksum: digest,
-                    },
-                    sample: None,
-                    score: Some(r.stats.score.total),
-                    created: r.created_at,
-                    unavailable,
-                });
+                posts.push(r.post()?);
             }
             report(posts.len());
             if familiar {

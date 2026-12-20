@@ -58,6 +58,7 @@ gridview.rows .check {margin:2px;}
 .fade-in {animation:ds-appear 220ms ease-out;}
 .loading, .waiting {animation:ds-pulse 1400ms ease-in-out infinite;}
 .mascot {color:alpha(@ds_dim,0.45);}
+.online-foot {padding:6px 13px;}
 .tank {color:@ds_accent;}
 .wait-text {color:@ds_text; font-size:0.95em;}
 .tile-name {background:alpha(black,0.72); color:white; padding:2px 6px; font-size:0.85em;}

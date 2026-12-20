@@ -374,7 +374,9 @@ fn explorer_smoke() {
     let provider = dir.path().join("provider");
     fixtures(&provider, &["--provider", "--count", "3"]);
     syncing::smoke(&s, provider, &wait);
+    pool_order(&s, &wait);
     live_rows(&s, &root, dir.path(), &wait);
+    browse(&s, &wait);
     // An empty folder offers setup, and a backup brings the index back.
     let (empty, saved) = (dir.path().join("empty"), dir.path().join("saved.sqlite"));
     std::fs::create_dir(&empty).unwrap();
@@ -397,6 +399,95 @@ fn explorer_smoke() {
     PROBLEMS.with_borrow(|p| assert!(p.is_empty(), "{}", p.join("\n")));
 }
 
+/// A downloaded pool is read in its own order, whatever the grid's sort is.
+fn pool_order(s: &Explorer, wait: &dyn Fn()) {
+    let mut ids: Vec<i64> = s.all().filter_map(|o| Some(item(&o).post?.id)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let order = vec![ids[1], ids[2], 999_999, ids[0]];
+    let posts = order.clone();
+    s.change_groups(async move |db| db.save_pool(7, "Moon Comic", &posts).await);
+    wait();
+    s.go(Page::Library(View::Pool(7)));
+    let shown: Vec<_> = (0..s.filtered.n_items())
+        .map(|i| s.at(i).unwrap().post.unwrap().id)
+        .collect();
+    assert_eq!(shown, [order[0], order[1], order[3]]);
+    shot(s, "pool");
+    s.go(Page::Library(View::All));
+}
+/// The e621 pages against a local stand-in.
+fn browse(s: &Explorer, wait: &dyn Fn()) {
+    use library::sync::remote::{Blacklist, mock};
+    use online::Feed;
+    s.go(Page::Online(Feed::Browse));
+    wait();
+    shot(s, "browse-empty");
+    let (client, log) = mock();
+    let mut account = library::accounts::Account {
+        name: "e621:fixture".into(),
+        remote: true,
+        source: "fixture".into(),
+        automatic: false,
+        on_launch: false,
+        interval: 86400,
+        options: Default::default(),
+        last_attempt: 0,
+        last_success: 0,
+        last_full: 0,
+    };
+    account.last_full = library::organize::now();
+    s.groups.borrow_mut().accounts.push(account);
+    s.use_online("e621:fixture", client, Blacklist::parse("spider"));
+    let asked = |text: &str| log.lock().unwrap().iter().any(|l| l.starts_with(text));
+    let until = |text: &str| pump(400, || !asked(text));
+    s.go(Page::Online(Feed::Favorites));
+    until("GET /favorites.json?page=2");
+    assert_eq!(s.online_rows(), 1);
+    s.go(Page::Online(Feed::Browse));
+    until("GET /posts.json?tags=&page=2");
+    until("GET /data/preview/2.jpg");
+    assert_eq!(s.online_rows(), 2);
+    shot(s, "browse");
+    s.open_post_at(0);
+    until("GET /comments.json");
+    shot(s, "post");
+    let press = |text: &str| {
+        let root = s.get::<gtk::Box>("online_page");
+        let b = find_button(root.upcast_ref(), text).unwrap_or_else(|| panic!("No {text}"));
+        b.emit_clicked();
+    };
+    press("Upvote 5");
+    until("POST /posts/1/votes.json score=1");
+    press("Upvote 6");
+    until("DELETE /posts/1/votes.json");
+    press("Favorite");
+    until("POST /favorites.json post_id=1");
+    press("Unfavorite");
+    until("DELETE /favorites/1.json");
+    press("Open pool #7");
+    until("GET /posts.json?tags=id%3A2%2C1");
+    shot(s, "browse-pool");
+    assert_eq!(s.online_rows(), 2, "{:#?}", log.lock().unwrap());
+    s.groups.borrow_mut().accounts.retain(|a| !a.remote);
+    s.forget_online();
+    s.go(Page::Library(View::All));
+}
+fn find_button(w: &gtk::Widget, text: &str) -> Option<gtk::Button> {
+    if let Some(b) = w.downcast_ref::<gtk::Button>()
+        && b.label().as_deref() == Some(text)
+    {
+        return Some(b.clone());
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if let Some(b) = find_button(&c, text) {
+            return Some(b);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
 /// Files saved by a sync appear without moving what is on screen.
 fn live_rows(s: &Explorer, root: &Path, dir: &Path, wait: &dyn Fn()) {
     s.load(root.to_owned(), vec![]);

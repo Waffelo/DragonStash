@@ -17,6 +17,8 @@ pub enum View {
     Videos,
     Missing,
     Collection(i64),
+    /// A downloaded pool in reading order.
+    Pool(i64),
 }
 impl View {
     pub fn accepts(self, r: &Item, now: i64) -> bool {
@@ -29,6 +31,8 @@ impl View {
             View::Videos => r.kind() == Kind::Video,
             View::Missing => r.missing,
             View::Collection(id) => r.collections.contains(&id),
+            // Membership needs the list of posts. See `Explorer::reading`.
+            View::Pool(_) => false,
         }
     }
 }
@@ -36,6 +40,7 @@ impl View {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Library(View),
+    Online(online::Feed),
     Downloads,
     Sync,
     Preferences,
@@ -113,6 +118,14 @@ impl Explorer {
             ..Default::default()
         });
         let lib = |v| Page::Library(v);
+        self.nav_head(&top, "e621", None);
+        for (feed, name, text) in [
+            (online::Feed::Browse, "search", "Browse e621"),
+            (online::Feed::Favorites, "heart", "Favorites on e621"),
+            (online::Feed::Pools, "list", "Pools on e621"),
+        ] {
+            self.nav_add(&top, Page::Online(feed), name, text);
+        }
         self.nav_head(&top, "Library", None);
         self.nav_add(&top, lib(View::All), "grid", "All media");
         self.nav_add(&top, lib(View::Recent), "clock", "Recently added");
@@ -132,6 +145,30 @@ impl Explorer {
         for c in &groups.collections {
             let b = self.nav_add(&top, lib(View::Collection(c.id)), "folder", &c.name);
             self.removable(&b, c, false);
+        }
+        if !groups.pools.is_empty() {
+            self.nav_head(&top, "Pools", None);
+        }
+        for p in &groups.pools {
+            let b = self.nav_add(&top, lib(View::Pool(p.id)), "list", &p.name);
+            let click = gtk::GestureClick::builder().button(3).build();
+            let (s, id) = (self.clone(), p.id);
+            click.connect_pressed(move |g, _, _, _| {
+                let (Some(w), s) = (g.widget(), s.clone()) else {
+                    return;
+                };
+                let remove = move || {
+                    if s.page.get() == Page::Library(View::Pool(id)) {
+                        s.go(Page::Library(View::All));
+                    }
+                    s.change_groups(async move |db| db.remove_pool(id).await);
+                };
+                popup(
+                    &w,
+                    vec![("close", "Remove pool, keep files".into(), Box::new(remove))],
+                );
+            });
+            b.add_controller(click);
         }
         self.nav_head(
             &top,
@@ -207,7 +244,7 @@ impl Explorer {
         });
         w.add_controller(click);
     }
-    fn change_groups<F>(&self, op: F)
+    pub fn change_groups<F>(&self, op: F)
     where
         F: AsyncFnOnce(&library::Library) -> anyhow::Result<()> + Send + 'static,
     {
@@ -218,14 +255,19 @@ impl Explorer {
         glib::spawn_future_local(async move {
             let result = engine::with(root, async move |db| {
                 op(db).await?;
-                Ok((db.collections().await?, db.searches().await?))
+                Ok((
+                    db.collections().await?,
+                    db.searches().await?,
+                    db.pools().await?,
+                ))
             })
             .await;
             match result {
-                Ok((collections, searches)) => {
+                Ok((collections, searches, pools)) => {
                     let mut g = s.groups.borrow_mut();
                     g.collections = collections;
                     g.searches = searches;
+                    g.pools = pools;
                     drop(g);
                     s.build_nav();
                 }
@@ -282,13 +324,24 @@ impl Explorer {
 
     pub fn recount(&self) {
         let t = now();
+        let pools: std::collections::HashMap<i64, std::collections::HashSet<i64>> = self
+            .groups
+            .borrow()
+            .pools
+            .iter()
+            .map(|p| (p.id, p.post_ids.iter().copied().collect()))
+            .collect();
         let mut counts = vec![0usize; self.nav.borrow().rows.len()];
         let nav = self.nav.borrow();
         for o in self.all() {
             let o = o.downcast_ref::<glib::BoxedAnyObject>().unwrap();
             let row = o.borrow::<Item>();
             for (n, (page, ..)) in counts.iter_mut().zip(&nav.rows) {
-                if let Page::Library(v) = page {
+                if let Page::Library(View::Pool(id)) = page {
+                    let post = row.post.as_ref().map(|p| p.id);
+                    *n += post.is_some_and(|p| pools.get(id).is_some_and(|set| set.contains(&p)))
+                        as usize;
+                } else if let Page::Library(v) = page {
                     *n += v.accepts(&row, t) as usize;
                 }
             }
@@ -327,11 +380,15 @@ impl Explorer {
     }
     pub fn go(&self, page: Page) {
         self.close_viewer();
+        if !matches!(page, Page::Online(_)) {
+            self.close_post();
+        }
         let changed = self.page.replace(page) != page;
         self.mark_nav();
         let sections = self.get::<gtk::Stack>("sections");
         let names = match page {
             Page::Library(_) => ("library", ""),
+            Page::Online(_) => ("online", "e621"),
             Page::Downloads => ("downloads", "Downloads"),
             Page::Sync => ("sync", "Sync & accounts"),
             Page::Preferences => ("preferences", "Preferences"),
@@ -355,6 +412,7 @@ impl Explorer {
                     self.resort();
                 }
             }
+            Page::Online(feed) => self.show_online(feed),
             Page::Downloads => self.show_downloads(),
             Page::Sync => self.show_sync(0),
             Page::Preferences => self.show_preferences(0),

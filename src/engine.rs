@@ -213,6 +213,25 @@ pub fn start(
     rx
 }
 
+/// Run network work for the window, away from the GTK thread.
+pub async fn net<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T, String> {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("network threads")
+        })
+        .spawn(work)
+        .await
+        .map_err(|_| "The request stopped unexpectedly".to_owned())?
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// Run a short library operation away from the GTK thread.
 pub async fn with<T: Send + 'static, F>(root: PathBuf, action: F) -> Result<T, String>
 where

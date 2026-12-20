@@ -4,6 +4,7 @@
 mod provider;
 use super::{Library, fingerprint, online, present, refresh_tags, valid_relative};
 use anyhow::{Context, Result, bail, ensure};
+pub use provider::remote;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -570,7 +571,7 @@ impl Library {
         }
         type Row = (String, String, String, i64, bool, i64, i64, i64, String);
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT account,started,status,seen,quick,fresh,updated,saved,detail FROM sync_runs ORDER BY id DESC LIMIT ?",
+            "SELECT account,started,status,seen,quick,fresh,updated,saved,detail FROM sync_runs WHERE status<>'browser' ORDER BY id DESC LIMIT ?",
         )
         .bind(limit)
         .fetch_all(&self.db)
@@ -788,14 +789,14 @@ impl Library {
         let attempt: i64 = sqlx::query_scalar("SELECT coalesce(max(attempt),0)+1 FROM transfers")
             .fetch_one(&self.db)
             .await?;
-        let files: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.status NOT IN ('done','held') AND f.active=1")
+        let files: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.status NOT IN ('done','held') AND (f.active=1 OR f.wanted=1)")
             .bind(&p.data.account)
             .fetch_one(&self.db)
             .await?;
         let mut file = 0;
         let mut swept = HashSet::new();
         loop {
-            let job:Option<JobRow>=sqlx::query_as("SELECT t.id,t.filename,t.digest,t.variant,t.size,f.record FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.attempt<? AND t.status NOT IN ('done','held') AND f.active=1 ORDER BY t.priority DESC,t.id LIMIT 1").bind(&p.data.account).bind(attempt).fetch_optional(&self.db).await?;
+            let job:Option<JobRow>=sqlx::query_as("SELECT t.id,t.filename,t.digest,t.variant,t.size,f.record FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.attempt<? AND t.status NOT IN ('done','held') AND (f.active=1 OR f.wanted=1) ORDER BY t.priority DESC,t.id LIMIT 1").bind(&p.data.account).bind(attempt).fetch_optional(&self.db).await?;
             let Some((id, mut name, digest, variant, size, record)) = job else {
                 break;
             };
@@ -1480,6 +1481,37 @@ mod tests {
         fs::write(&target, bytes)?;
         db.repair(&p, &stop).await?;
         assert!(!db.queue("queued", 9).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requested_posts_download_without_being_favorites() -> Result<()> {
+        let (_source, mut p) = fixture()?;
+        let dir = tempfile::tempdir()?;
+        let db = super::super::open(dir.path()).await?;
+        let (stop, o) = (AtomicBool::new(false), Options::default());
+        let post = p.data.posts.remove(0);
+        let ask = [(post.clone(), false)];
+        assert_eq!(db.request("test", &ask, &o).await?, 1);
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        let file = dir.path().join("6 - A_B.png");
+        assert!(file.exists() && db.history(9).await?.is_empty());
+        let row = db.list().await?.remove(0);
+        assert_eq!(row.post.map(|p| p.active), Some(0));
+        assert_eq!(db.request("test", &ask, &o).await?, 0);
+        // It is not a favorite, so deleting it by hand is final until asked.
+        fs::remove_file(&file)?;
+        assert_eq!(db.restore_missing("test", &stop).await?, 0);
+        assert_eq!(db.request("test", &ask, &o).await?, 1);
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert!(file.exists());
+        db.mark_favorite("test", 6, true).await?;
+        assert_eq!(db.known("test").await?, HashSet::from([6]));
+        db.save_pool(7, "Comic", &[9, 6]).await?;
+        db.save_pool(7, "Comic", &[6, 8]).await?;
+        assert_eq!(db.pools().await?[0].post_ids, [6, 8]);
+        db.remove_pool(7).await?;
+        assert!(db.pools().await?.is_empty() && file.exists());
         Ok(())
     }
 

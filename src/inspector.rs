@@ -244,7 +244,7 @@ impl Explorer {
             parts.push(bytes(row.size));
         }
         if post.as_ref().is_some_and(|p| p.active == 0) {
-            parts.push("No longer a remote favorite".into());
+            parts.push("Not a favorite on e621".into());
         }
         i.meta.set_label(&parts.join("   ·   "));
         if !row.missing {

@@ -1135,7 +1135,10 @@ impl Explorer {
             })
             .await;
             match result {
-                Ok(()) => s.notice("Account saved. Choose filters, then Sync now."),
+                Ok(()) => {
+                    s.forget_online();
+                    s.notice("Account saved. Choose filters, then Sync now.");
+                }
                 Err(e) => s.notice(&e),
             }
             s.sync_changed();

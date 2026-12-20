@@ -40,7 +40,7 @@ impl Explorer {
     }
     /// True if a new row could move what the user is looking at.
     fn browsing(&self) -> bool {
-        let random = self.page.get() == Page::Library(View::Random);
+        let random = matches!(self.page.get(), Page::Library(View::Random | View::Pool(_)));
         let appends = self.settings.borrow().sort == 1 && !random;
         self.viewer.borrow().is_some() || !(self.at_top() || appends)
     }
@@ -218,6 +218,7 @@ impl Explorer {
         self.select_first();
         self.visibility();
         self.recount();
+        self.refresh_online();
         self.schedule();
     }
     /// GTK keeps the old first row in view. Glide up to the new ones.
