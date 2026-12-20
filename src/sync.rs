@@ -143,6 +143,8 @@ pub struct Run {
 #[derive(Clone, Debug)]
 pub struct Progress {
     pub id: i64,
+    /// Path inside the stash.
+    pub name: String,
     pub bytes: u64,
     pub total: u64,
     /// Position in this run.
@@ -519,6 +521,16 @@ impl Library {
                 .collect(),
         )
     }
+    /// Known files that are gone and waiting to be downloaded again.
+    pub async fn returning(&self) -> Result<HashSet<PathBuf>> {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT m.path FROM transfers t JOIN media m ON m.path=t.filename
+             WHERE t.status NOT IN ('done','held')",
+        )
+        .fetch_all(&self.db)
+        .await?;
+        Ok(names.into_iter().map(PathBuf::from).collect())
+    }
     pub async fn counts(&self) -> Result<Vec<(String, i64)>> {
         if !self.organized {
             return Ok(vec![]);
@@ -834,6 +846,7 @@ impl Library {
                 let report = |bytes: u64| {
                     notify(Progress {
                         id,
+                        name: name.clone(),
                         bytes,
                         total: asset.size,
                         file,

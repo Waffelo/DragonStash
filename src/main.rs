@@ -6,6 +6,7 @@ mod inspector;
 mod library;
 mod live;
 mod media;
+mod metadata;
 mod preferences;
 mod scheduler;
 mod search;
@@ -634,6 +635,19 @@ impl Explorer {
             },
             move |text| b.say(text),
         );
+        let s = self.clone();
+        v.save_volume.replace(Some(Box::new(move |volume, muted| {
+            s.configure(|c| (c.volume, c.muted) = (volume, muted));
+        })));
+        let click = gtk::GestureClick::builder().button(3).build();
+        let s = self.clone();
+        click.connect_pressed(move |g, _, x, y| {
+            if let Some(w) = g.widget() {
+                let at = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+                popup(&w, s.item_menu()).set_pointing_to(Some(&at));
+            }
+        });
+        v.widget.add_controller(click);
         let slot = self.get::<gtk::Box>("viewer_slot");
         clear(&slot);
         slot.append(&v.widget);
@@ -783,6 +797,7 @@ impl Explorer {
                 let rows = self.chosen();
                 self.star(!rows.iter().all(|o| item(o).starred));
             }
+            gdk::Key::c if control && !typing => self.copy_image(),
             gdk::Key::w | gdk::Key::q if control => window.close(),
             gdk::Key::comma if control => self.go(Page::Preferences),
             gdk::Key::plus | gdk::Key::equal | gdk::Key::minus | gdk::Key::_0 if control => {
@@ -814,6 +829,9 @@ impl Explorer {
                     gdk::Key::Escape if window.is_fullscreen() => window.unfullscreen(),
                     gdk::Key::Escape => self.close_viewer(),
                     gdk::Key::f => self.fullscreen(),
+                    gdk::Key::Up => v.louder(5),
+                    gdk::Key::Down => v.louder(-5),
+                    gdk::Key::m => v.mute(),
                     gdk::Key::Left if shift => v.skip(-5.),
                     gdk::Key::Right if shift => v.skip(5.),
                     gdk::Key::Left => v.step(-1),
@@ -1015,6 +1033,8 @@ impl Explorer {
                 }
             });
         self.install_live();
+        self.get::<gtk::Box>("empty")
+            .prepend(&mascot(Pose::Waiting, 96));
         let window = self.get::<adw::ApplicationWindow>("window");
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);

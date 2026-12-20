@@ -36,8 +36,8 @@ fn controls(w: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
         || w.is::<gtk::Scale>()
         || w.is::<gtk::GridView>()
         || w.is::<gtk::ListView>();
-    // The desktop's own window buttons follow its rules, not ours.
-    if w.is::<gtk::WindowControls>() {
+    // Window and dialog close buttons belong to the desktop and libadwaita.
+    if w.is::<gtk::WindowControls>() || w.is::<gtk::Button>() && w.has_css_class("close") {
         return;
     }
     if one {
@@ -66,6 +66,24 @@ thread_local! {
     /// Findings from every page, reported together at the end.
     static PROBLEMS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
 }
+fn text_anywhere(w: &gtk::Widget, text: &str) -> bool {
+    if !w.is_mapped() {
+        return false;
+    }
+    if w.downcast_ref::<gtk::Label>()
+        .is_some_and(|l| l.text() == text)
+    {
+        return true;
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if text_anywhere(&c, text) {
+            return true;
+        }
+        child = c.next_sibling();
+    }
+    false
+}
 /// Every control needs a spoken name and must be reachable with Tab.
 fn audit(s: &Explorer, page: &str) {
     // GTK leaves controls without a position out of the Tab order.
@@ -77,7 +95,11 @@ fn audit(s: &Explorer, page: &str) {
     let window = s.get::<adw::ApplicationWindow>("window");
     let before = gtk::prelude::GtkWindowExt::focus(&window);
     let mut found = vec![];
-    controls(window.upcast_ref(), &mut found);
+    // A dialog is modal, so only its own controls count.
+    match window.visible_dialog() {
+        Some(d) => controls(d.upcast_ref(), &mut found),
+        None => controls(window.upcast_ref(), &mut found),
+    }
     let mut reached: Vec<gtk::Widget> = vec![];
     gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
     for _ in 0..600 {
@@ -316,6 +338,15 @@ fn explorer_smoke() {
     let (at, _) = v.clock().unwrap();
     assert!((at - 0.6).abs() < 0.11, "paused seek landed at {at}");
     shot(&s, "player");
+    v.set_volume(40, false);
+    assert_eq!(s.settings.borrow().volume, 40);
+    v.mute();
+    assert!(s.settings.borrow().muted);
+    v.louder(5);
+    assert_eq!(
+        (s.settings.borrow().volume, s.settings.borrow().muted),
+        (5, false)
+    );
     s.close_viewer();
     s.configure(|c| c.autoplay = false);
     wait();
@@ -409,6 +440,10 @@ fn live_rows(s: &Explorer, root: &Path, dir: &Path, wait: &dyn Fn()) {
     // The full reload after a sync keeps the view as well.
     let missing = || s.all().filter(|o| item(o).missing).count();
     let lost = missing();
+    let cover = |text: &str| {
+        let gallery = s.get::<gtk::ScrolledWindow>("gallery");
+        text_anywhere(gallery.upcast_ref(), text)
+    };
     let gone = root.join("Summit 0000.png");
     std::fs::rename(&gone, dir.join("gone.png")).unwrap();
     s.refresh();
@@ -421,6 +456,49 @@ fn live_rows(s: &Explorer, root: &Path, dir: &Path, wait: &dyn Fn()) {
     pump(500, || s.live.running.get());
     assert_eq!(missing(), lost);
     assert_eq!((adj.value(), seen()), before);
+
+    // A missing tile goes from the placeholder to a filling bar.
+    s.go(Page::Library(View::Missing));
+    let row = s.at(0).unwrap();
+    pump(300, || false);
+    assert!(cover("Missing file"));
+    s.sync.running.set(true);
+    s.tiles.returning.borrow_mut().insert(row.path.clone());
+    s.show_waits();
+    assert!(cover("Waiting to download"));
+    s.coming(&library::sync::Progress {
+        id: 1,
+        name: row.path.to_str().unwrap().into(),
+        bytes: 60,
+        total: 100,
+        file: 1,
+        files: 1,
+        speed: 1e6,
+    });
+    assert!(cover("Downloading"));
+    shot(s, "downloading");
+    s.sync.running.set(false);
+    s.show_waits();
+    s.go(Page::Library(View::All));
+    s.selection.select_item(1, true);
+    s.copy_image();
+    let window = s.get::<adw::ApplicationWindow>("window");
+    let formats = || window.clipboard().formats();
+    pump(300, || false);
+    assert!(formats().contain_mime_type("image/png"));
+    s.copy_file();
+    assert!(formats().contains_type(gdk::FileList::static_type()));
+    let found = embed::Found {
+        program: Some("DragonStash".into()),
+        post: Some("42".into()),
+        tags: vec![("general".into(), "sky".into())],
+        raw: "<x:xmpmeta/>".into(),
+        ..Default::default()
+    };
+    let dialog = s.metadata_dialog(&s.at(1).unwrap(), Ok(Some(found)));
+    shot(s, "metadata");
+    dialog.force_close();
+    pump(300, || false);
 
     adj.set_value(0.);
     pump(500, || false);

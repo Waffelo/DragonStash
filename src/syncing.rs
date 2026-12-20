@@ -99,6 +99,8 @@ impl Explorer {
                     Event::Done(result) => {
                         s.sync.running.set(false);
                         s.sync.progress.take();
+                        s.tiles.landed.borrow_mut().clear();
+                        s.show_waits();
                         s.sync.stage.take();
                         if let Err(e) = &result {
                             s.sync.failed.replace(Some(e.clone()));
@@ -150,11 +152,13 @@ impl Explorer {
                     db.counts().await?,
                     db.history(50).await?,
                     crate::avatars(db, &db.accounts().await?),
+                    db.returning().await?,
                 ))
             })
             .await;
             match facts {
-                Ok((accounts, counts, history, avatars)) => {
+                Ok((accounts, counts, history, avatars, returning)) => {
+                    s.tiles.returning.replace(returning);
                     let mut g = s.groups.borrow_mut();
                     g.waiting = counts.iter().filter(|c| c.0 != "done").map(|c| c.1).sum();
                     g.accounts = accounts;
@@ -163,6 +167,7 @@ impl Explorer {
                 }
                 Err(e) => return s.notice(&e),
             }
+            s.show_waits();
             s.recount();
             match s.page.get() {
                 Page::Downloads => s.fill_downloads(),
@@ -185,6 +190,7 @@ impl Explorer {
         self.sync
             .part
             .set(Some((p.file as f64 - 1. + current) / p.files.max(1) as f64));
+        self.coming(&p);
         self.sync.progress.replace(Some(p));
         self.show_status();
         if changed {
@@ -1220,6 +1226,7 @@ pub fn smoke(s: &Explorer, provider: PathBuf, wait: &dyn Fn()) {
     s.sync.running.set(true);
     s.show_progress(Progress {
         id: 1,
+        name: "none.png".into(),
         bytes: 50,
         total: 100,
         file: 12,

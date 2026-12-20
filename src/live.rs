@@ -13,6 +13,14 @@ pub struct Live {
     held: RefCell<Vec<glib::Object>>,
     dirty: Cell<bool>,
     pub running: Cell<bool>,
+    /// Rows that fade in when their picture is ready.
+    fresh: RefCell<HashSet<i64>>,
+    glide: RefCell<Option<adw::TimedAnimation>>,
+}
+impl Live {
+    pub fn arrived(&self, id: i64) -> bool {
+        self.fresh.borrow_mut().remove(&id)
+    }
 }
 /// Place of a row in one of the model's pages, and what to put there.
 type Edit = (gio::ListStore, u32, Option<glib::Object>);
@@ -84,6 +92,9 @@ impl Explorer {
                         s.live.dirty.set(true);
                     }
                     s.search.learn(&new);
+                    // These have a picture now, so they fade in too.
+                    let ids = back.iter().map(|r| r.id);
+                    s.live.fresh.borrow_mut().extend(ids);
                     let object = |r| glib::BoxedAnyObject::new(r).upcast::<glib::Object>();
                     let mut back: HashMap<_, _> =
                         back.into_iter().map(|r| (r.id, object(r))).collect();
@@ -194,6 +205,10 @@ impl Explorer {
             return;
         }
         let top = self.at_top();
+        self.live
+            .fresh
+            .borrow_mut()
+            .extend(rows.iter().map(item_id));
         let page = gio::ListStore::new::<glib::BoxedAnyObject>();
         page.extend_from_slice(rows);
         self.pages.append(&page);
@@ -205,15 +220,25 @@ impl Explorer {
         self.recount();
         self.schedule();
     }
-    /// GTK keeps the old first row in view, so ask for the new one.
+    /// GTK keeps the old first row in view. Glide up to the new ones.
     fn to_top(&self) {
-        if self.filtered.n_items() == 0 {
-            return;
-        }
-        self.get::<gtk::GridView>("grid")
-            .scroll_to(0, gtk::ListScrollFlags::NONE, None);
-        let adj = self.get::<gtk::ScrolledWindow>("gallery").vadjustment();
-        glib::idle_add_local_once(move || adj.set_value(0.));
+        let s = self.clone();
+        // The new rows have a place after the next layout.
+        glib::timeout_add_local_once(Duration::from_millis(30), move || {
+            let adj = s.get::<gtk::ScrolledWindow>("gallery").vadjustment();
+            // From far away only the last part is animated.
+            let from = adj.value().min(adj.page_size() * 1.2);
+            if from < 1. {
+                return adj.set_value(0.);
+            }
+            let a = adj.clone();
+            let target = adw::CallbackAnimationTarget::new(move |v| a.set_value(v));
+            let grid = s.get::<gtk::GridView>("grid");
+            let glide = adw::TimedAnimation::new(&grid, from, 0., 320, target);
+            glide.set_easing(adw::Easing::EaseOutCubic);
+            glide.play();
+            s.live.glide.replace(Some(glide));
+        });
     }
     /// Add everything that was kept back.
     pub fn release(&self) {
@@ -222,6 +247,7 @@ impl Explorer {
         self.show_held();
     }
     pub fn forget_held(&self) {
+        self.live.fresh.borrow_mut().clear();
         self.live.held.borrow_mut().clear();
         self.show_held();
     }
@@ -248,6 +274,18 @@ impl Explorer {
         });
     }
     pub fn install_live(&self) {
+        // The user's own scrolling always wins.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let s = self.clone();
+        wheel.connect_scroll(move |_, _, _| {
+            if let Some(glide) = s.live.glide.take() {
+                glide.pause();
+            }
+            glib::Propagation::Proceed
+        });
+        self.get::<gtk::ScrolledWindow>("gallery")
+            .add_controller(wheel);
         let s = self.clone();
         self.get::<gtk::Button>("new_files")
             .connect_clicked(move |_| {

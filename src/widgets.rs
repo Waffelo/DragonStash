@@ -97,6 +97,11 @@ fn shape(name: &str) -> &'static str {
         "filter" => "M3 6h10 M17 6h4 M15 4v4 M3 12h4 M11 12h10 M9 10v4 M3 18h8 M15 18h6 M13 16v4",
         "sort" => "M7 4v16 M3.5 16.5l3.5 3.5l3.5 -3.5 M13 5h8 M13 10h6 M13 15h4",
         "search" => "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0 -13z M15.5 15.5l5 5",
+        "volume" => "M4 9.5v5h3.5l5 4v-13l-5 4z M16 9a4.5 4.5 0 0 1 0 6 M18.5 6.5a8 8 0 0 1 0 11",
+        "muted" => "M4 9.5v5h3.5l5 4v-13l-5 4z M16 9.5l5 5 M21 9.5l-5 5",
+        "copy" => "M9 9h11v11h-11z M5 15h-1v-11h11v1",
+        "info" => "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0 -18z M12 11v5.5 M12 7.5h.01",
+        "mascot" => "M4 5h16v14h-16z M9.8 10a2.2 2.2 0 1 1 3.2 2c-.7 .4 -1 .8 -1 1.5 M12 16h.01",
         "plus" => "M12 5v14 M5 12h14",
         "minus" => "M5 12h14",
         "close" => "M6 6l12 12 M18 6l-12 12",
@@ -147,6 +152,24 @@ pub fn icon_button(name: &str, tip: &str) -> gtk::Button {
     b.add_css_class("flat");
     set_icon(&b, name, tip);
     b
+}
+/// Where the mascot will appear. Every spot uses `mascot`, so the artwork can
+/// replace the neutral placeholder here without touching any page.
+#[derive(Clone, Copy)]
+pub enum Pose {
+    /// A file is missing or cannot be shown.
+    Confused,
+    /// Nothing here yet.
+    Waiting,
+}
+pub fn mascot(pose: Pose, size: i32) -> gtk::Image {
+    let image = icon(match pose {
+        Pose::Confused => "mascot",
+        Pose::Waiting => "image",
+    });
+    image.set_pixel_size(size);
+    image.add_css_class("mascot");
+    image
 }
 /// A cropped thumbnail of exactly this size, whatever the image's shape.
 pub fn thumb(size: i32) -> (gtk::Overlay, gtk::Picture) {

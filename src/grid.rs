@@ -1,7 +1,7 @@
 use super::*;
 use crate::widgets::*;
 use scheduler::{Job, Motion, Request, Source, Ticket};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const AUTOPLAY: usize = 8;
 
@@ -18,6 +18,35 @@ pub struct Tiles {
     pointer: Cell<Option<usize>>,
     pressure: Cell<bool>,
     rebuild: Cell<Option<u32>>,
+    /// Missing files a sync will bring back, and those that just arrived.
+    pub returning: RefCell<HashSet<PathBuf>>,
+    pub landed: RefCell<HashSet<PathBuf>>,
+    /// The file being downloaded and how much of it is here.
+    active: RefCell<Option<(PathBuf, f64)>>,
+}
+
+/// Covers a tile that has no picture: the mascot, a line of text and a bar.
+struct Wait {
+    frame: gtk::Overlay,
+    cover: gtk::Box,
+    path: PathBuf,
+    list: bool,
+}
+impl Wait {
+    fn show(&self, state: &str, text: &str, part: Option<f64>) {
+        for class in ["waiting", "loading"] {
+            self.frame.remove_css_class(class);
+        }
+        if !state.is_empty() {
+            self.frame.add_css_class(state);
+        }
+        self.cover.set_visible(!text.is_empty() && !self.list);
+        let words: gtk::Label = self.cover.last_child().and_downcast().unwrap();
+        words.set_label(text);
+        let bar: gtk::ProgressBar = words.prev_sibling().and_downcast().unwrap();
+        bar.set_visible(part.is_some());
+        bar.set_fraction(part.unwrap_or(0.).clamp(0., 1.));
+    }
 }
 
 pub struct Binding {
@@ -32,6 +61,9 @@ pub struct Binding {
     error: Option<gtk::Label>,
     failed: bool,
     missed: bool,
+    missing: bool,
+    wait: Option<Wait>,
+    since: u64,
 }
 impl Binding {
     fn ask(&self, priority: u32, size: i32, cached_only: bool) -> Option<Request> {
@@ -100,7 +132,49 @@ impl Explorer {
             error: None,
             failed: row.missing,
             missed: false,
+            missing: row.missing,
+            wait: None,
+            since: now(),
         }
+    }
+    fn show_wait(&self, b: &Binding) {
+        let Some(w) = &b.wait else { return };
+        if !b.missing {
+            if b.quality == 0 && !b.failed {
+                w.show("loading", "", None);
+            }
+            return;
+        }
+        let active = self.tiles.active.borrow();
+        if let Some((_, part)) = active.as_ref().filter(|a| a.0 == w.path) {
+            w.show("", "Downloading", Some(*part));
+        } else if self.tiles.landed.borrow().contains(&w.path) {
+            w.show("loading", "Opening", Some(1.));
+        } else if self.sync.running.get() && self.tiles.returning.borrow().contains(&w.path) {
+            w.show("waiting", "Waiting to download", None);
+        } else {
+            w.show("", "Missing file", None);
+        }
+    }
+    /// Refresh every visible tile that has no file.
+    pub fn show_waits(&self) {
+        if !self.sync.running.get() {
+            self.tiles.active.take();
+        }
+        for b in self.tiles.bound.borrow().values().filter(|b| b.missing) {
+            self.show_wait(b);
+        }
+    }
+    pub fn coming(&self, p: &library::sync::Progress) {
+        let part = p.bytes as f64 / p.total.max(1) as f64;
+        let next = (PathBuf::from(&p.name), part);
+        let old = self.tiles.active.replace(Some(next.clone()));
+        if let Some((path, _)) = old
+            && path != next.0
+        {
+            self.tiles.landed.borrow_mut().insert(path);
+        }
+        self.show_waits();
     }
     /// Show the selected file in the inspector, starting from its tile.
     pub fn preview(&self, row: Option<&Item>) {
@@ -196,6 +270,19 @@ impl Explorer {
                 .css_classes(["tile-name"])
                 .build();
             o.add_overlay(&name);
+            let cover = vbox(8);
+            cover.set_halign(gtk::Align::Center);
+            cover.set_valign(gtk::Align::Center);
+            cover.set_can_target(false);
+            cover.set_visible(false);
+            cover.append(&mascot(Pose::Confused, (tile / 3).min(72)));
+            let bar = gtk::ProgressBar::new();
+            bar.set_width_request(tile * 6 / 10);
+            cover.append(&bar);
+            let words = label("", &["subtle"]);
+            words.set_halign(gtk::Align::Center);
+            cover.append(&words);
+            o.add_overlay(&cover);
             let id = key(&o);
             let motion = gtk::EventControllerMotion::new();
             let a = s.clone();
@@ -274,9 +361,16 @@ impl Explorer {
             }
             error.set_label(match row.missing {
                 true if list => "!",
-                true => "Missing file",
-                false => "",
+                _ => "",
             });
+            b.picture.remove_css_class("fade-in");
+            b.wait = Some(Wait {
+                frame: o.clone(),
+                cover: inner(&o, 5),
+                path: row.path.clone(),
+                list,
+            });
+            s.show_wait(&b);
             b.badge = Some(badge);
             b.error = Some(error);
             o.set_tooltip_text(Some(&row.path.to_string_lossy()));
@@ -616,7 +710,15 @@ impl Explorer {
                         b.picture.set_paintable(Some(&texture));
                     }
                     b.texture = Some(texture);
+                    // Pictures that were ready at once stay instant.
+                    let late = now() - b.since > 60;
+                    if b.quality == 0 && id != 0 && (self.live.arrived(b.ticket.id) || late) {
+                        b.picture.add_css_class("fade-in");
+                    }
                     b.quality = job.size;
+                    if let Some(w) = &b.wait {
+                        w.show("", "", None);
+                    }
                     if let Some(label) = &b.badge {
                         // The decoded bytes decide, whatever the extension says.
                         b.moving = p.badge.is_some();
@@ -629,7 +731,9 @@ impl Explorer {
                 Err(_) if job.cached_only => b.missed = true,
                 Err(e) => {
                     b.failed = true;
-                    if let Some(label) = &b.error {
+                    if let Some(w) = b.wait.as_ref().filter(|w| !w.list) {
+                        w.show("", "No preview", None);
+                    } else if let Some(label) = &b.error {
                         label.set_label("No preview");
                     } else {
                         self.inspector.meta.set_label(e);

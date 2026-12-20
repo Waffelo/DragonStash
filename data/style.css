@@ -54,6 +54,12 @@ gridview.rows > child:selected {background:alpha(@ds_accent,0.14); outline-width
 gridview.rows .check {margin:2px;}
 .file-row {padding:4px 8px;}
 .duration {background:alpha(black,0.82); color:white; padding:2px 7px; margin:5px; border-radius:3px; font-size:0.85em; font-weight:bold;}
+@keyframes ds-appear {from {opacity:0;} to {opacity:1;}}
+@keyframes ds-pulse {from {background-color:@ds_tile;} 50% {background-color:@ds_raised;} to {background-color:@ds_tile;}}
+.fade-in {animation:ds-appear 220ms ease-out;}
+.loading, .waiting {animation:ds-pulse 1400ms ease-in-out infinite;}
+.mascot {color:alpha(@ds_dim,0.45);}
+gridview progressbar trough, gridview progressbar progress {min-height:5px;}
 .tile-name {background:alpha(black,0.72); color:white; padding:2px 6px; font-size:0.85em;}
 .blurred {filter:blur(22px);}
 .hide-media picture {filter:blur(30px);}

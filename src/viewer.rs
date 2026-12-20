@@ -40,6 +40,8 @@ struct Clock {
     /// Zero until the container reports it.
     length: AtomicU64,
     seek: AtomicU64,
+    /// Percent, or zero while muted.
+    volume: AtomicU64,
 }
 struct Play {
     clock: Arc<Clock>,
@@ -83,6 +85,7 @@ fn stream(request: &Play, hardware: bool) -> Result<()> {
     let run = || -> Result<()> {
         let mut playing = false;
         let mut still = false;
+        let mut loud = NONE;
         while !request.frames.is_closed() {
             let play = !request.paused.load(Ordering::Relaxed);
             if play != playing {
@@ -103,6 +106,12 @@ fn stream(request: &Play, hardware: bool) -> Result<()> {
                 }
             }
             let clock = &request.clock;
+            let volume = clock.volume.load(Ordering::Relaxed);
+            if !request.muted && volume != loud {
+                // Loudness is roughly cubic to the ear.
+                player.set_property("volume", (volume as f64 / 100.).powi(3));
+                loud = volume;
+            }
             if let Some(at) = player.query_position::<gst::ClockTime>() {
                 let target = clock.seek.swap(NONE, Ordering::Relaxed);
                 if target == NONE {
@@ -237,6 +246,7 @@ fn start(
         position: AtomicU64::new(0),
         length: AtomicU64::new(0),
         seek: AtomicU64::new(NONE),
+        volume: AtomicU64::new(100),
     });
     submit(Play {
         clock: clock.clone(),
@@ -303,6 +313,7 @@ fn gif_frames() -> Result<()> {
             position: AtomicU64::new(0),
             length: AtomicU64::new(0),
             seek: AtomicU64::new(NONE),
+            volume: AtomicU64::new(100),
         }),
         path,
         hardware: false,
@@ -451,6 +462,8 @@ pub struct Entry {
     pub path: PathBuf,
 }
 
+/// Receives the loudness in percent and whether it is muted.
+type SaveVolume = Box<dyn Fn(u32, bool)>;
 pub struct Viewer {
     pub widget: gtk::Box,
     picture: gtk::Picture,
@@ -464,6 +477,13 @@ pub struct Viewer {
     bar: gtk::Box,
     time: gtk::Label,
     timeline: gtk::Scale,
+    sound: gtk::Box,
+    mute: gtk::Button,
+    level: gtk::Scale,
+    volume: Cell<(u32, bool)>,
+    /// Shown instead of a file that is gone or broken.
+    lost: gtk::Box,
+    lost_text: gtk::Label,
     /// Rounded length from the preview, for containers that report none.
     length: Cell<f64>,
     moved: Cell<std::time::Instant>,
@@ -476,6 +496,7 @@ pub struct Viewer {
     quality: Cell<i32>,
     settings: Settings,
     jobs: Sender<Request>,
+    pub save_volume: RefCell<Option<SaveVolume>>,
     select: Box<dyn Fn(usize, i64)>,
     report: Box<dyn Fn(&str)>,
 }
@@ -514,6 +535,7 @@ impl Viewer {
         (self.report)("Loading…");
         (self.select)(index, self.items[index].id);
         self.playable(false);
+        self.lost.set_visible(false);
         self.length.set(0.);
         self.request();
     }
@@ -634,8 +656,47 @@ impl Viewer {
                 };
                 (self.report)(&text);
             }
-            Err(e) => (self.report)(&e.to_string()),
+            Err(e) => {
+                (self.report)(&e.to_string());
+                let gone = !self.items[self.index.get()].path.is_file();
+                self.lost_text.set_label(if gone {
+                    "This file is missing. The next sync downloads it again if it is still a favorite."
+                } else {
+                    "This file cannot be shown."
+                });
+                self.picture.set_paintable(gdk::Paintable::NONE);
+                self.lost.set_visible(true);
+            }
         }
+    }
+    /// Change loudness in percent, or switch the sound off and on.
+    pub fn set_volume(&self, percent: u32, muted: bool) {
+        let percent = percent.min(100);
+        self.volume.set((percent, muted));
+        let heard = if muted { 0 } else { percent };
+        set_icon(
+            &self.mute,
+            if heard == 0 { "muted" } else { "volume" },
+            if muted { "Unmute (M)" } else { "Mute (M)" },
+        );
+        self.level.set_value(heard as f64);
+        if let Some(p) = self.player.borrow().as_ref() {
+            p.clock.volume.store(heard as u64, Ordering::Relaxed);
+        }
+        self.moved.set(std::time::Instant::now());
+        if let Some(save) = self.save_volume.borrow().as_ref() {
+            save(percent, muted);
+        }
+    }
+    pub fn louder(&self, by: i32) {
+        let (percent, muted) = self.volume.get();
+        let from = if muted { 0 } else { percent };
+        self.set_volume(from.saturating_add_signed(by), false);
+    }
+    pub fn mute(&self) {
+        let (percent, muted) = self.volume.get();
+        // Unmuting at zero would stay silent.
+        self.set_volume(if muted { percent.max(10) } else { percent }, !muted);
     }
     pub fn zoom_text(&self) -> String {
         match self.zoom.get() {
@@ -695,6 +756,9 @@ impl Viewer {
         }
     }
     fn playable(&self, on: bool) {
+        let path = &self.items[self.index.get()].path;
+        self.sound
+            .set_visible(library::kind(path) == library::Kind::Video);
         self.bar.set_visible(on);
         self.show_playing(false);
         self.big.set_visible(on);
@@ -782,6 +846,9 @@ impl Viewer {
                 }
             },
         );
+        let (percent, muted) = self.volume.get();
+        let heard = if muted { 0 } else { percent };
+        player.clock.volume.store(heard as u64, Ordering::Relaxed);
         self.player.replace(Some(player));
     }
     /// Stop playback and decoding before the widget goes away.
@@ -840,7 +907,26 @@ pub fn show(
     bar.append(&play);
     bar.append(&timeline);
     bar.append(&time);
+    let sound = hbox(4);
+    let mute = icon_button("volume", "Mute (M)");
+    let level = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 5.);
+    level.set_width_request(90);
+    level.update_property(&[gtk::accessible::Property::Label("Volume")]);
+    sound.append(&mute);
+    sound.append(&level);
+    bar.append(&sound);
     over.add_overlay(&bar);
+    let lost = vbox(14);
+    lost.set_halign(gtk::Align::Center);
+    lost.set_valign(gtk::Align::Center);
+    lost.set_visible(false);
+    lost.append(&mascot(Pose::Confused, 120));
+    let lost_text = label("", &["subtle"]);
+    lost_text.set_wrap(true);
+    lost_text.set_max_width_chars(40);
+    lost_text.set_justify(gtk::Justification::Center);
+    lost.append(&lost_text);
+    over.add_overlay(&lost);
     let steps = [
         ("previous", "Previous (←)", gtk::Align::Start, -1),
         ("next", "Next (→)", gtk::Align::End, 1),
@@ -879,6 +965,13 @@ pub fn show(
         bar,
         time,
         timeline: timeline.clone(),
+        sound,
+        mute: mute.clone(),
+        level: level.clone(),
+        volume: Cell::new((settings.volume, settings.muted)),
+        lost,
+        lost_text,
+        save_volume: Default::default(),
         length: Cell::new(0.),
         moved: Cell::new(std::time::Instant::now()),
         player: Default::default(),
@@ -922,6 +1015,21 @@ pub fn show(
     timeline.connect_change_value(move |_, _, to| {
         if let Some(v) = weak.upgrade() {
             v.seek(to);
+        }
+        glib::Propagation::Stop
+    });
+    let (percent, muted) = viewer.volume.get();
+    viewer.set_volume(percent, muted);
+    let weak = Rc::downgrade(&viewer);
+    mute.connect_clicked(move |_| {
+        if let Some(v) = weak.upgrade() {
+            v.mute();
+        }
+    });
+    let weak = Rc::downgrade(&viewer);
+    level.connect_change_value(move |_, _, to| {
+        if let Some(v) = weak.upgrade() {
+            v.set_volume(to.clamp(0., 100.) as u32, false);
         }
         glib::Propagation::Stop
     });

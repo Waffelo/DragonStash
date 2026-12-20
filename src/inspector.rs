@@ -465,12 +465,28 @@ impl Explorer {
                 .into(),
                 act(Box::new(move |s| s.star(on))),
             ),
+            ("copy", "Copy file".into(), act(Box::new(|s| s.copy_file()))),
+            (
+                "info",
+                "File metadata…".into(),
+                act(Box::new(|s| s.show_metadata())),
+            ),
             (
                 "folder",
                 "Open folder".into(),
                 act(Box::new(|s| s.open_folder())),
             ),
         ];
+        if first.kind() == library::Kind::Image && !first.missing {
+            menu.insert(
+                1,
+                (
+                    "copy",
+                    "Copy image".into(),
+                    act(Box::new(|s| s.copy_image())),
+                ),
+            );
+        }
         if first
             .post
             .as_ref()

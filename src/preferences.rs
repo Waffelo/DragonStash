@@ -33,6 +33,9 @@ pub struct Settings {
     pub adaptive: bool,
     pub idle: bool,
     pub hardware: bool,
+    /// Viewer loudness in percent.
+    pub volume: u32,
+    pub muted: bool,
     /// Dark, light, or follow the desktop.
     pub theme: u32,
     pub comfortable: bool,
@@ -86,6 +89,8 @@ impl Settings {
             adaptive: true,
             idle: false,
             hardware: true,
+            volume: 80,
+            muted: false,
             theme: 0,
             comfortable: false,
             corners: 0,
@@ -190,6 +195,7 @@ impl Settings {
         self.rows = self.rows.min(16);
         self.neighbors = self.neighbors.min(12);
         self.hover_ms = self.hover_ms.clamp(100, 3000);
+        self.volume = self.volume.min(100);
         self.theme = self.theme.min(2);
         self.accent = self.accent.min(ACCENTS.len() as u32 - 1);
         self.corners = self.corners.min(24);
@@ -1070,6 +1076,7 @@ fn shortcuts() -> gtk::ScrolledWindow {
                 ("Open a stash", "Ctrl O"),
                 ("Refresh", "Ctrl R"),
                 ("Sync now", "Ctrl S"),
+                ("Copy image", "Ctrl C"),
                 ("Add to or remove from Favorites", "Ctrl D"),
                 ("Thumbnail size", "Ctrl + −, Ctrl 0"),
                 ("Library sidebar", "Ctrl B"),
@@ -1084,6 +1091,7 @@ fn shortcuts() -> gtk::ScrolledWindow {
                 ("Previous and next", "← →"),
                 ("Play or pause", "Click or Space"),
                 ("Skip 5 seconds", "Shift ← →"),
+                ("Volume, mute", "↑ ↓, M"),
                 ("Fit", "0"),
                 ("Actual size", "1"),
                 ("Zoom", "+ −"),

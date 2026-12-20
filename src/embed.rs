@@ -41,6 +41,67 @@ fn bag(name: &str, items: impl Iterator<Item = String>) -> String {
     format!("<{name}><rdf:Bag>{items}</rdf:Bag></{name}>")
 }
 
+/// Receives the XMP found in a file and returns the one to store.
+type Merge<'a> = &'a mut dyn FnMut(Option<&str>) -> Result<String>;
+
+/// What a file says about itself.
+#[derive(Debug, Default, PartialEq)]
+pub struct Found {
+    /// Set only for a block written by DragonStash.
+    pub program: Option<String>,
+    pub post: Option<String>,
+    pub link: Option<String>,
+    pub checksum: Option<String>,
+    pub tags: Vec<(String, String)>,
+    /// Standard keywords, whoever wrote them.
+    pub keywords: Vec<String>,
+    pub raw: String,
+}
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&format!("</{name}>"))?;
+    Some(&text[start..start + end])
+}
+fn items(text: &str, name: &str) -> Vec<String> {
+    field(text, name)
+        .into_iter()
+        .flat_map(|list| list.split("<rdf:li>").skip(1))
+        .filter_map(|i| Some(unescape(i.split_once("</rdf:li>")?.0)))
+        .collect()
+}
+/// Metadata inside an image, or None if it has none.
+pub fn read(file: &[u8]) -> Result<Option<Found>> {
+    let mut raw = None;
+    // The rewritten copy is thrown away, only the old text matters.
+    Facts::rewrite(file, &mut |old| {
+        raw = old.map(str::to_owned);
+        Ok(String::new())
+    })?;
+    Ok(raw.map(|raw| {
+        let one = |name: &str| field(&raw, &format!("dragonstash:{name}")).map(unescape);
+        Found {
+            program: one("Program"),
+            post: one("PostId"),
+            link: one("Source"),
+            checksum: one("OriginalChecksum"),
+            tags: items(&raw, "dragonstash:Tags")
+                .iter()
+                .filter_map(|t| t.split_once(':'))
+                .map(|(g, n)| (g.to_owned(), n.to_owned()))
+                .collect(),
+            keywords: items(&raw, "dc:subject"),
+            raw: raw.clone(),
+        }
+    }))
+}
+
 impl Facts {
     /// Our own block. `keywords` adds the standard field other apps read.
     pub fn block(&self, keywords: bool) -> String {
@@ -87,16 +148,19 @@ impl Facts {
     }
     /// The whole file with these tags inside.
     pub fn write(&self, file: &[u8]) -> Result<Vec<u8>> {
+        Self::rewrite(file, &mut |old| self.merge(old))
+    }
+    fn rewrite(file: &[u8], merge: Merge) -> Result<Vec<u8>> {
         match kind(file) {
-            Some(Kind::Png) => self.png(file),
-            Some(Kind::Jpeg) => self.jpeg(file),
-            Some(Kind::Webp) => self.webp(file),
-            Some(Kind::Gif) => self.gif(file),
+            Some(Kind::Png) => Self::png(file, merge),
+            Some(Kind::Jpeg) => Self::jpeg(file, merge),
+            Some(Kind::Webp) => Self::webp(file, merge),
+            Some(Kind::Gif) => Self::gif(file, merge),
             None => bail!("This format cannot hold tags"),
         }
     }
 
-    fn png(&self, file: &[u8]) -> Result<Vec<u8>> {
+    fn png(file: &[u8], merge: Merge) -> Result<Vec<u8>> {
         let (mut at, mut old, mut rest) = (8, None, vec![]);
         loop {
             let size = be(file, at)?;
@@ -128,7 +192,7 @@ impl Facts {
         let mut body = b"iTXt".to_vec();
         body.extend_from_slice(PNG_XMP);
         body.extend_from_slice(&[0; 4]);
-        body.extend_from_slice(self.merge(old)?.as_bytes());
+        body.extend_from_slice(merge(old)?.as_bytes());
         let mut out = file[..8].to_vec();
         out.extend_from_slice(&rest[..25]);
         out.extend_from_slice(&(body.len() as u32 - 4).to_be_bytes());
@@ -139,7 +203,7 @@ impl Facts {
         Ok(out)
     }
 
-    fn jpeg(&self, file: &[u8]) -> Result<Vec<u8>> {
+    fn jpeg(file: &[u8], merge: Merge) -> Result<Vec<u8>> {
         let (mut at, mut old) = (2, None);
         let mut head = file[..2].to_vec();
         let (mut insert, mut leading) = (2, true);
@@ -169,7 +233,7 @@ impl Facts {
             }
             at = end;
         }
-        let text = self.merge(old)?;
+        let text = merge(old)?;
         let size = 2 + JPEG_XMP.len() + text.len();
         let size = u16::try_from(size).context("Too many tags for a JPEG")?;
         let mut out = head[..insert].to_vec();
@@ -182,7 +246,7 @@ impl Facts {
         Ok(out)
     }
 
-    fn webp(&self, file: &[u8]) -> Result<Vec<u8>> {
+    fn webp(file: &[u8], merge: Merge) -> Result<Vec<u8>> {
         let end = 8 + le(file, 4)?;
         ensure!(end <= file.len(), "Damaged WebP");
         let (mut at, mut old, mut body) = (12, None, vec![]);
@@ -223,7 +287,7 @@ impl Facts {
             body.splice(0..0, head);
         }
         *body.get_mut(8).context("Damaged WebP")? |= 0x04;
-        let text = self.merge(old)?;
+        let text = merge(old)?;
         body.extend_from_slice(b"XMP ");
         body.extend_from_slice(&(text.len() as u32).to_le_bytes());
         body.extend_from_slice(text.as_bytes());
@@ -237,7 +301,7 @@ impl Facts {
         Ok(out)
     }
 
-    fn gif(&self, file: &[u8]) -> Result<Vec<u8>> {
+    fn gif(file: &[u8], merge: Merge) -> Result<Vec<u8>> {
         let byte = |i: usize| file.get(i).copied().context("Damaged GIF");
         let table = |flags: u8| {
             if flags & 0x80 == 0 {
@@ -277,7 +341,7 @@ impl Facts {
             at = end;
         }
         out.extend_from_slice(GIF_XMP);
-        out.extend_from_slice(self.merge(old)?.as_bytes());
+        out.extend_from_slice(merge(old)?.as_bytes());
         out.push(1);
         out.extend((0..=255).rev());
         out.push(0);
@@ -384,6 +448,11 @@ mod tests {
             }
             assert_eq!(before, frames(), "{name}");
             assert!(crate::media::decode(&path, 64).is_ok(), "{name}");
+            let found = read(&first)?.unwrap();
+            assert_eq!(found.program.as_deref(), Some("DragonStash"));
+            assert_eq!(found.tags, facts("sky").tags, "{name}");
+            assert_eq!(found.keywords, ["a&b", "sky"]);
+            assert_eq!(read(&plain)?, None, "{name}");
             // New tags replace the old block instead of piling up.
             let second = facts("sun").write(&first)?;
             assert_eq!(second, facts("sun").write(&plain)?, "{name}");
