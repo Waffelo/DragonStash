@@ -166,6 +166,7 @@ impl Explorer {
             s.recount();
             match s.page.get() {
                 Page::Downloads => s.fill_downloads(),
+                Page::Setup => s.show_setup(),
                 Page::Sync if !s.sync.running.get() => s.show_sync(s.sync_tab.get()),
                 _ => {}
             }

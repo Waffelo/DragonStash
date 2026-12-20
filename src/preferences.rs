@@ -55,6 +55,7 @@ pub struct Settings {
     pub files: Options,
 }
 
+pub const LAYOUTS: [&str; 4] = ["", "{artist}/", "{year}/{month}/", "{year}/{artist}/"];
 pub const ACCENTS: [&str; 6] = [
     "#ff9248", "#f5c451", "#6fcb97", "#62a8f0", "#b197fc", "#f08490",
 ];
@@ -105,7 +106,7 @@ impl Settings {
         }
     }
     /// Apply only the performance part of a profile.
-    fn with_profile(&self, index: u32) -> Self {
+    pub fn with_profile(&self, index: u32) -> Self {
         let p = Self::profile(index);
         Self {
             ram: p.ram,
@@ -372,7 +373,7 @@ impl Explorer {
         stack.set_visible_child_name(names[tab]);
     }
 
-    fn set<T: 'static>(&self, apply: impl Fn(&mut Settings, T) + 'static) -> Box<dyn Fn(T)> {
+    pub fn set<T: 'static>(&self, apply: impl Fn(&mut Settings, T) + 'static) -> Box<dyn Fn(T)> {
         let s = self.clone();
         Box::new(move |value| s.configure(|c| apply(c, value)))
     }
@@ -518,7 +519,6 @@ impl Explorer {
         );
 
         let g = card(&main, "File organization");
-        const LAYOUTS: [&str; 4] = ["", "{artist}/", "{year}/{month}/", "{year}/{artist}/"];
         const NAMES: [&str; 4] = [
             "{id} - {artist}",
             "{id}",
@@ -920,41 +920,64 @@ impl Explorer {
                 },
             );
     }
-    fn restore_backup(&self) {
+    pub fn restore_backup(&self) {
+        let s = self.clone();
+        gtk::FileDialog::builder()
+            .title("Choose a backup")
+            .build()
+            .open(
+                Some(&self.get::<adw::ApplicationWindow>("window")),
+                gio::Cancellable::NONE,
+                move |file| {
+                    let Some(source) = file.ok().and_then(|f| f.path()) else {
+                        return;
+                    };
+                    // Nothing to lose in an empty stash.
+                    if s.model.n_items() == 0 && s.groups.borrow().accounts.is_empty() {
+                        return s.restore_from(source);
+                    }
+                    let a = s.clone();
+                    confirm(
+                        &s.get::<adw::ApplicationWindow>("window"),
+                        "Restore this backup?",
+                        "It replaces the tags, notes, collections and history of the open stash. Media files stay as they are and the current index is kept next to the restored one.",
+                        "Restore",
+                        move || a.restore_from(source.clone()),
+                    );
+                },
+            );
+    }
+    pub fn restore_from(&self, source: PathBuf) {
         let Some(root) = self.root.borrow().clone() else {
             return;
         };
+        if !self.exclusive() {
+            return;
+        }
         let s = self.clone();
-        gtk::FileDialog::builder().title("Choose a backup").build().open(
-            Some(&self.get::<adw::ApplicationWindow>("window")),
-            gio::Cancellable::NONE,
-            move |file| {
-                let Some(source) = file.ok().and_then(|f| f.path()) else { return };
-                let window = s.get::<adw::ApplicationWindow>("window");
-                confirm(&window, "Restore this backup?",
-                    "It replaces the tags, notes, collections and history of the open stash. Media files stay as they are and the current index is kept next to the restored one.",
-                    "Restore", move || {
-                        if !s.exclusive() { return; }
-                        let (s, root, source) = (s.clone(), root.clone(), source.clone());
-                        s.busy(true);
-                        glib::spawn_future_local(async move {
-                            let target = root.clone();
-                            let result = gio::spawn_blocking(move || {
-                                tokio::runtime::Builder::new_current_thread().enable_all().build()?
-                                    .block_on(crate::library::organize::restore(&target, &source))
-                            }).await;
-                            s.busy(false);
-                            match result {
-                                Ok(Ok(previous)) => {
-                                    s.notice(&format!("Restored. Previous index kept at {}", previous.display()));
-                                    s.load(root, vec![]);
-                                }
-                                Ok(Err(e)) => s.notice(&format!("{e:#}")),
-                                Err(_) => s.notice("Restore stopped unexpectedly"),
-                            }
-                        });
-                    });
-            });
+        s.busy(true);
+        glib::spawn_future_local(async move {
+            let target = root.clone();
+            let result = gio::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(crate::library::organize::restore(&target, &source))
+            })
+            .await;
+            s.busy(false);
+            match result {
+                Ok(Ok(previous)) => {
+                    s.notice(&format!(
+                        "Restored. Sync to download missing files. Previous index kept at {}",
+                        previous.display()
+                    ));
+                    s.load(root, vec![]);
+                }
+                Ok(Err(e)) => s.notice(&format!("{e:#}")),
+                Err(_) => s.notice("Restore stopped unexpectedly"),
+            }
+        });
     }
     fn preview_moves(&self) {
         let Some(root) = self.root.borrow().clone() else {

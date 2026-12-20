@@ -39,6 +39,8 @@ pub enum Page {
     Downloads,
     Sync,
     Preferences,
+    /// Shown for a stash without files or accounts.
+    Setup,
 }
 
 /// Tooltip and action behind a section's plus button.
@@ -333,6 +335,7 @@ impl Explorer {
             Page::Downloads => ("downloads", "Downloads"),
             Page::Sync => ("sync", "Sync & accounts"),
             Page::Preferences => ("preferences", "Preferences"),
+            Page::Setup => ("setup", "Set up your stash"),
         };
         sections.set_visible_child_name(names.0);
         self.get::<gtk::Label>("page_title").set_label(names.1);
@@ -355,6 +358,7 @@ impl Explorer {
             Page::Downloads => self.show_downloads(),
             Page::Sync => self.show_sync(0),
             Page::Preferences => self.show_preferences(0),
+            Page::Setup => self.show_setup(),
         }
         self.chrome();
         self.show_status();

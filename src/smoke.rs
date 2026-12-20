@@ -330,6 +330,22 @@ fn explorer_smoke() {
     let provider = dir.path().join("provider");
     fixtures(&provider, &["--provider", "--count", "3"]);
     syncing::smoke(&s, provider, &wait);
+    // An empty folder offers setup, and a backup brings the index back.
+    let (empty, saved) = (dir.path().join("empty"), dir.path().join("saved.sqlite"));
+    std::fs::create_dir(&empty).unwrap();
+    let dest = saved.clone();
+    glib::MainContext::default()
+        .block_on(engine::with(root, async move |db| db.backup(&dest).await))
+        .unwrap();
+    s.load(empty, vec![]);
+    wait();
+    assert_eq!(s.page.get(), Page::Setup);
+    shot(&s, "setup");
+    s.restore_from(saved);
+    wait();
+    wait();
+    assert_eq!(s.page.get(), Page::Library(View::All));
+    assert_eq!(s.model.n_items(), 300);
     window.close();
     PROBLEMS.with_borrow(|p| assert!(p.is_empty(), "{}", p.join("\n")));
 }

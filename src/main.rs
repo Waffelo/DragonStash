@@ -7,6 +7,7 @@ mod media;
 mod preferences;
 mod scheduler;
 mod search;
+mod setup;
 mod sidebar;
 mod syncing;
 mod viewer;
@@ -269,6 +270,18 @@ impl Explorer {
                 }
             }
             s.busy(false);
+            if opened {
+                let blank = s.model.n_items() == 0;
+                let fresh = {
+                    let g = s.groups.borrow();
+                    blank && g.accounts.is_empty() && g.history.is_empty()
+                };
+                if s.page.get() == Page::Setup && !blank {
+                    s.go(Page::Library(View::All));
+                } else if s.page.get() == Page::Setup || (!again && fresh) {
+                    s.go(Page::Setup);
+                }
+            }
             if opened && !again {
                 s.configure(|c| c.last_stash = std::path::absolute(&root).ok());
                 s.sync_if_due(true);
@@ -376,8 +389,8 @@ impl Explorer {
             )
         } else if self.model.n_items() == 0 {
             (
-                "This stash is empty. Import files or sync an account.",
-                "Import files…",
+                "This stash is empty. Connect an account, restore a backup or import files.",
+                "Set up stash…",
             )
         } else {
             ("No matching files", "")
@@ -1008,7 +1021,13 @@ impl Explorer {
         });
         let s = self.clone();
         self.get::<gtk::Button>("empty_action")
-            .connect_clicked(move |_| s.import());
+            .connect_clicked(move |_| {
+                if s.root.borrow().is_some() {
+                    s.go(Page::Setup);
+                } else {
+                    s.choose_stash();
+                }
+            });
         let window = self.get::<adw::ApplicationWindow>("window");
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
