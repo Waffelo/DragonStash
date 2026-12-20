@@ -21,6 +21,18 @@ pub struct Asset {
     #[serde(alias = "sha256")]
     checksum: String,
 }
+fn no(b: &bool) -> bool {
+    !b
+}
+/// Remote tag groups that credit a process rather than a person.
+const NOT_ARTISTS: [&str; 5] = [
+    "avoid_posting",
+    "conditional_dnp",
+    "epilepsy_warning",
+    "sound_warning",
+    "third-party_edit",
+];
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Post {
     id: i64,
@@ -29,6 +41,14 @@ pub struct Post {
     original: Asset,
     #[serde(default)]
     sample: Option<Asset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    score: Option<i64>,
+    /// ISO date of the post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<String>,
+    /// Still a favorite, with no file offered by the provider.
+    #[serde(default, skip_serializing_if = "no")]
+    unavailable: bool,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -39,15 +59,89 @@ pub struct Provider {
     root: PathBuf,
     data: Manifest,
     session: Option<provider::ClientSession>,
+    /// Newest favorites only. Absent posts say nothing about removals.
+    pub quick: bool,
 }
-#[derive(Default, Clone)]
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sidecar {
+    #[default]
+    Off,
+    Beside,
+    Folder,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Options {
+    pub skip_images: bool,
+    pub skip_gifs: bool,
+    pub skip_videos: bool,
+    /// Leave provider tags as first downloaded.
+    pub keep_tags: bool,
+    pub sidecar: Sidecar,
     pub sample: bool,
     pub rating: String,
     pub tags: String,
     pub ext: String,
     pub max_bytes: u64,
     pub template: String,
+}
+
+/// Show what a template produces without touching any file.
+pub fn example(template: &str) -> Result<String> {
+    Post {
+        id: 4821930,
+        rating: "s".into(),
+        tags: BTreeMap::from([
+            ("artist".into(), vec!["emberfall".into()]),
+            ("general".into(), vec!["horns".into(), "sunset".into()]),
+        ]),
+        original: Asset {
+            name: "example.png".into(),
+            size: 1,
+            checksum: String::new(),
+        },
+        sample: None,
+        score: None,
+        created: Some("2026-04-18".into()),
+        unavailable: false,
+    }
+    .filename(&Options {
+        template: template.into(),
+        ..Default::default()
+    })
+}
+
+pub const PART: &str = ".dragonstash-part-";
+
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub id: i64,
+    pub name: String,
+    pub size: u64,
+    pub status: String,
+    pub detail: String,
+}
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub account: String,
+    pub started: String,
+    pub status: String,
+    pub seen: i64,
+    pub quick: bool,
+    pub fresh: i64,
+    pub updated: i64,
+    pub saved: i64,
+    pub detail: String,
+}
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub id: i64,
+    pub bytes: u64,
+    pub total: u64,
+    pub speed: f64,
 }
 
 fn safe(text: &str) -> String {
@@ -89,7 +183,14 @@ impl Post {
     }
     fn matches(&self, o: &Options) -> bool {
         let (_, a) = self.asset(o.sample);
-        (o.max_bytes == 0 || a.size <= o.max_bytes)
+        let skip = match super::kind(Path::new(&a.name)) {
+            super::Kind::Image => o.skip_images,
+            super::Kind::Gif => o.skip_gifs,
+            super::Kind::Video => o.skip_videos,
+        };
+        !self.unavailable
+            && !skip
+            && (o.max_bytes == 0 || a.size <= o.max_bytes)
             && (o.rating.is_empty() || self.rating == o.rating)
             && (o.ext.is_empty()
                 || Path::new(&a.name)
@@ -105,7 +206,7 @@ impl Post {
                     != word.starts_with('-')
             })
     }
-    fn filename(&self, o: &Options) -> Result<String> {
+    pub fn filename(&self, o: &Options) -> Result<String> {
         let (_, asset) = self.asset(o.sample);
         let ext = Path::new(&asset.name)
             .extension()
@@ -123,9 +224,23 @@ impl Post {
             &self
                 .tags
                 .get("artist")
-                .map(|v| v.join(", "))
-                .unwrap_or_default(),
+                .map(|v| {
+                    v.iter()
+                        .filter(|a| !NOT_ARTISTS.contains(&a.as_str()))
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "unknown_artist".into()),
         );
+        let date = |range: std::ops::Range<usize>| {
+            self.created
+                .as_deref()
+                .and_then(|d| d.get(range))
+                .filter(|d| d.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or("undated")
+        };
         let tags = safe(
             &self
                 .tags
@@ -139,6 +254,8 @@ impl Post {
             &o.template
         };
         let name = template
+            .replace("{year}", date(0..4))
+            .replace("{month}", date(5..7))
             .replace("{id}", &self.id.to_string())
             .replace("{artist}", &artist)
             .replace("{tags}", &tags)
@@ -158,6 +275,9 @@ impl Post {
 }
 
 impl Provider {
+    pub fn account(&self) -> &str {
+        &self.data.account
+    }
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         let path = root.join("favorites.json");
@@ -193,9 +313,11 @@ impl Provider {
             root,
             data,
             session: None,
+            quick: false,
         })
     }
-    pub fn preview(&self, o: &Options) -> Result<String> {
+    #[cfg(test)]
+    fn preview(&self, o: &Options) -> Result<String> {
         let mut paths = Vec::new();
         let mut bytes = 0u64;
         let mut total = 0;
@@ -214,19 +336,11 @@ impl Provider {
             paths.join("\n")
         ))
     }
-    pub fn export(&self, dest: &Path, o: &Options) -> Result<()> {
-        let mut tmp = NamedTempFile::new_in(dest.parent().context("Choose an export directory")?)?;
-        let posts: Vec<_> = self.data.posts.iter().filter(|p| p.matches(o)).collect();
-        serde_json::to_writer_pretty(tmp.as_file_mut(), &posts)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(dest)?;
-        Ok(())
-    }
 }
 
 type JobRow = (i64, String, String, String, i64, String);
 impl Library {
-    fn writable(&self) -> Result<()> {
+    pub fn writable(&self) -> Result<()> {
         ensure!(
             !self.offline && online(&self.root, self.remote),
             "Stash offline. Reconnect before syncing."
@@ -241,14 +355,23 @@ impl Library {
     ) -> Result<()> {
         self.writable()?;
         let account = &provider.data.account;
-        let run = sqlx::query("INSERT INTO sync_runs(account) VALUES(?)")
+        // Only one scan per account can advance, so older ones have died.
+        sqlx::query(
+            "UPDATE sync_runs SET status='interrupted' WHERE account=? AND status='running'",
+        )
+        .bind(account)
+        .execute(&self.db)
+        .await?;
+        let run = sqlx::query("INSERT INTO sync_runs(account,quick) VALUES(?,?)")
             .bind(account)
+            .bind(provider.quick)
             .execute(&self.db)
             .await?
             .last_insert_rowid();
         let result = self.scan_pages(provider, o, stop, run).await;
-        if result.is_err() {
-            sqlx::query("UPDATE sync_runs SET status='incomplete' WHERE id=?")
+        if let Err(e) = &result {
+            sqlx::query("UPDATE sync_runs SET status='incomplete',detail=? WHERE id=?")
+                .bind(format!("{e:#}"))
                 .bind(run)
                 .execute(&self.db)
                 .await?;
@@ -271,17 +394,32 @@ impl Library {
                 .fetch_one(&mut *tx)
                 .await?;
             ensure!(latest == run, "A newer scan has started");
+            let (mut fresh, mut updated, mut saved) = (0, 0, 0);
             for post in posts {
                 ensure!(
                     !stop.load(Ordering::Relaxed),
                     "Scan paused. Files retained."
                 );
-                sqlx::query("INSERT INTO favorites(account,post_id,record,last_seen) VALUES(?,?,?,?) ON CONFLICT(account,post_id) DO UPDATE SET active=1,record=excluded.record,last_seen=excluded.last_seen")
-                    .bind(account).bind(post.id).bind(serde_json::to_string(post)?).bind(run).execute(&mut *tx).await?;
+                let record = serde_json::to_string(post)?;
+                let known: Option<(String, bool)> = sqlx::query_as(
+                    "SELECT record,active FROM favorites WHERE account=? AND post_id=?",
+                )
+                .bind(account)
+                .bind(post.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match &known {
+                    Some((old, true)) => updated += (*old != record && !post.unavailable) as i64,
+                    _ => fresh += 1,
+                }
+                // A withdrawn file must not erase the record of a local copy.
+                sqlx::query("INSERT INTO favorites(account,post_id,record,last_seen) VALUES(?,?,?,?) ON CONFLICT(account,post_id) DO UPDATE SET active=1,record=CASE WHEN ? THEN record ELSE excluded.record END,last_seen=excluded.last_seen")
+                    .bind(account).bind(post.id).bind(record).bind(run).bind(post.unavailable).execute(&mut *tx).await?;
                 let hashes:Vec<Vec<u8>>=sqlx::query_scalar("SELECT DISTINCT local_hash FROM transfers JOIN media ON media.sha256=transfers.local_hash WHERE account=? AND post_id=? AND status='done' AND digest IN (?,?)")
                     .bind(account).bind(post.id).bind(&post.original.checksum).bind(post.sample.as_ref().map(|s|&s.checksum)).fetch_all(&mut *tx).await?;
-                for hash in hashes {
-                    refresh_tags(&mut tx, &hash, Some(post.normalized_tags()?)).await?;
+                saved += !hashes.is_empty() as i64;
+                for hash in hashes.iter().filter(|_| !o.keep_tags) {
+                    refresh_tags(&mut tx, hash, Some(post.normalized_tags()?)).await?;
                 }
                 if !post.matches(o) {
                     continue;
@@ -290,13 +428,19 @@ impl Library {
                 sqlx::query("INSERT INTO transfers(account,post_id,variant,filename,size,digest) VALUES(?,?,?,?,?,?) ON CONFLICT(account,post_id,variant,digest) DO NOTHING")
                     .bind(account).bind(post.id).bind(variant).bind(post.filename(o)?).bind(asset.size as i64).bind(&asset.checksum).execute(&mut *tx).await?;
             }
-            sqlx::query("UPDATE sync_runs SET page=?,seen=seen+? WHERE id=?")
+            sqlx::query("UPDATE sync_runs SET page=?,seen=seen+?,fresh=fresh+?,updated=updated+?,saved=saved+? WHERE id=?")
                 .bind(page as i64 + 1)
                 .bind(posts.len() as i64)
+                .bind(fresh)
+                .bind(updated)
+                .bind(saved)
                 .bind(run)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            if p.quick && fresh == 0 {
+                break;
+            }
         }
         self.writable()?;
         ensure!(!stop.load(Ordering::Relaxed), "Scan paused");
@@ -306,11 +450,13 @@ impl Library {
             .fetch_one(&mut *tx)
             .await?;
         ensure!(latest == run, "Newer scan started");
-        sqlx::query("UPDATE favorites SET active=0 WHERE account=? AND last_seen<?")
-            .bind(account)
-            .bind(run)
-            .execute(&mut *tx)
-            .await?;
+        if !p.quick {
+            sqlx::query("UPDATE favorites SET active=0 WHERE account=? AND last_seen<?")
+                .bind(account)
+                .bind(run)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("UPDATE sync_runs SET status='complete' WHERE id=?")
             .bind(run)
             .execute(&mut *tx)
@@ -318,39 +464,134 @@ impl Library {
         tx.commit().await?;
         Ok(())
     }
-    pub async fn summary(&self) -> Result<String> {
-        let jobs: Vec<(String, i64)> =
-            sqlx::query_as("SELECT status,count(*) FROM transfers GROUP BY status")
+    async fn recorded(&self, account: &str, o: &Options) -> Result<Vec<Post>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT record FROM favorites WHERE account=? AND active=1 ORDER BY post_id",
+        )
+        .bind(account)
+        .fetch_all(&self.db)
+        .await?;
+        let mut posts: Vec<Post> = rows
+            .iter()
+            .map(|r| serde_json::from_str(r))
+            .collect::<Result<_, _>>()?;
+        posts.retain(|p| p.matches(o));
+        Ok(posts)
+    }
+    /// Files and bytes the current filters would archive in total.
+    pub async fn estimate(&self, account: &str, o: &Options) -> Result<(usize, u64)> {
+        let posts = self.recorded(account, o).await?;
+        Ok((
+            posts.len(),
+            posts.iter().map(|p| p.asset(o.sample).1.size).sum(),
+        ))
+    }
+    pub async fn export(&self, account: &str, dest: &Path, o: &Options) -> Result<usize> {
+        let posts = self.recorded(account, o).await?;
+        let mut tmp = NamedTempFile::new_in(dest.parent().context("Choose an export directory")?)?;
+        serde_json::to_writer_pretty(tmp.as_file_mut(), &posts)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(dest)
+            .context("Choose a new file name for this export")?;
+        Ok(posts.len())
+    }
+    /// Posts already recorded, so a quick scan knows where to stop.
+    pub async fn known(&self, account: &str) -> Result<HashSet<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT post_id FROM favorites WHERE account=? AND active=1")
+                .bind(account)
                 .fetch_all(&self.db)
-                .await?;
-        let recent: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT filename,status,detail FROM transfers ORDER BY status='done',id DESC LIMIT 25",
+                .await?
+                .into_iter()
+                .collect(),
+        )
+    }
+    pub async fn counts(&self) -> Result<Vec<(String, i64)>> {
+        if !self.organized {
+            return Ok(vec![]);
+        }
+        Ok(sqlx::query_as(
+            "SELECT status,count(*) FROM transfers WHERE hidden=0 GROUP BY status ORDER BY status",
         )
         .fetch_all(&self.db)
-        .await?;
-        let history: Vec<(String, String, String, i64)> = sqlx::query_as(
-            "SELECT account,started,status,seen FROM sync_runs ORDER BY id DESC LIMIT 5",
+        .await?)
+    }
+    pub async fn queue(&self, status: &str, limit: i64) -> Result<Vec<Transfer>> {
+        if !self.organized {
+            return Ok(vec![]);
+        }
+        let rows: Vec<(i64, String, i64, String, String)> = sqlx::query_as(
+            "SELECT id,filename,size,status,detail FROM transfers WHERE hidden=0 AND (?1='' OR status=?1)
+             ORDER BY status='done',priority DESC,CASE WHEN status='done' THEN -id ELSE id END LIMIT ?2",
         )
+        .bind(status)
+        .bind(limit)
         .fetch_all(&self.db)
         .await?;
-        let mut lines = vec![
-            jobs.iter()
-                .map(|(s, n)| format!("{n} {s}"))
-                .collect::<Vec<_>>()
-                .join("   ·   "),
-        ];
-        lines.extend(
-            recent
-                .into_iter()
-                .map(|(name, state, error)| format!("{state}    {name}   {error}")),
-        );
-        lines.push("\nScan history (UTC)".into());
-        lines.extend(
-            history
-                .into_iter()
-                .map(|(a, t, s, n)| format!("{t}    {a}    {s}    {n} posts")),
-        );
-        Ok(lines.join("\n"))
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, size, status, detail)| Transfer {
+                id,
+                name,
+                size: size as u64,
+                status,
+                detail,
+            })
+            .collect())
+    }
+    pub async fn history(&self, limit: i64) -> Result<Vec<Run>> {
+        if !self.organized {
+            return Ok(vec![]);
+        }
+        type Row = (String, String, String, i64, bool, i64, i64, i64, String);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT account,started,status,seen,quick,fresh,updated,saved,detail FROM sync_runs ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Run {
+                account: r.0,
+                started: r.1,
+                status: r.2,
+                seen: r.3,
+                quick: r.4,
+                fresh: r.5,
+                updated: r.6,
+                saved: r.7,
+                detail: r.8,
+            })
+            .collect())
+    }
+    /// Held jobs stay out of automatic runs until resumed.
+    pub async fn hold(&self, id: i64) -> Result<()> {
+        self.writable()?;
+        sqlx::query("UPDATE transfers SET status='held',detail='' WHERE id=? AND status<>'done'")
+            .bind(id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+    /// Queue one job at the front, or every failed job.
+    pub async fn retry(&self, id: Option<i64>) -> Result<()> {
+        self.writable()?;
+        if let Some(id) = id {
+            sqlx::query("UPDATE transfers SET status='queued',detail='',priority=(SELECT max(priority)+1 FROM transfers) WHERE id=? AND status<>'done'").bind(id)
+        } else {
+            sqlx::query("UPDATE transfers SET status='queued',detail='' WHERE status='failed'")
+        }
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+    pub async fn clear_done(&self) -> Result<()> {
+        self.writable()?;
+        sqlx::query("UPDATE transfers SET hidden=1 WHERE status='done'")
+            .execute(&self.db)
+            .await?;
+        Ok(())
     }
 
     pub async fn repair(&self, p: &Provider, stop: &AtomicBool) -> Result<()> {
@@ -386,12 +627,14 @@ impl Library {
                     "Existing file differs. Recovery will use a separate path.",
                 )
             };
-            sqlx::query("UPDATE transfers SET status='queued',filename=?,detail=? WHERE id=?")
-                .bind(next)
-                .bind(msg)
-                .bind(id)
-                .execute(&self.db)
-                .await?;
+            sqlx::query(
+                "UPDATE transfers SET status='queued',hidden=0,filename=?,detail=? WHERE id=?",
+            )
+            .bind(next)
+            .bind(msg)
+            .bind(id)
+            .execute(&self.db)
+            .await?;
         }
         Ok(())
     }
@@ -399,19 +642,27 @@ impl Library {
     pub async fn transfer(
         &self,
         p: &Provider,
+        o: &Options,
         stop: &AtomicBool,
-        notify: impl Fn(String),
+        notify: impl Fn(Progress),
     ) -> Result<()> {
         self.writable()?;
-        let mut after = 0;
+        let attempt: i64 = sqlx::query_scalar("SELECT coalesce(max(attempt),0)+1 FROM transfers")
+            .fetch_one(&self.db)
+            .await?;
+        let mut swept = HashSet::new();
         loop {
-            let job:Option<JobRow>=sqlx::query_as("SELECT t.id,t.filename,t.digest,t.variant,t.size,f.record FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.id>? AND t.status!='done' AND f.active=1 ORDER BY t.id LIMIT 1").bind(&p.data.account).bind(after).fetch_optional(&self.db).await?;
+            let job:Option<JobRow>=sqlx::query_as("SELECT t.id,t.filename,t.digest,t.variant,t.size,f.record FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.attempt<? AND t.status NOT IN ('done','held') AND f.active=1 ORDER BY t.priority DESC,t.id LIMIT 1").bind(&p.data.account).bind(attempt).fetch_optional(&self.db).await?;
             let Some((id, mut name, digest, variant, size, record)) = job else {
                 break;
             };
             let post: Post = serde_json::from_str(&record)?;
             let (kind, asset) = post.asset(variant == "sample");
-            after = id;
+            sqlx::query("UPDATE transfers SET attempt=? WHERE id=?")
+                .bind(attempt)
+                .bind(id)
+                .execute(&self.db)
+                .await?;
             if asset.checksum != digest || kind != variant || asset.size != size as u64 {
                 continue;
             }
@@ -441,7 +692,20 @@ impl Library {
                         name = other;
                     }
                 }
-                let path = copy_verified(&self.root, p, asset, &name, stop, &notify).await?;
+                let folder = ensure_folder(&self.root, Path::new(&name))?;
+                if swept.insert(folder.clone()) {
+                    sweep(&folder);
+                }
+                let start = std::time::Instant::now();
+                let report = |bytes: u64| {
+                    notify(Progress {
+                        id,
+                        bytes,
+                        total: asset.size,
+                        speed: bytes as f64 / start.elapsed().as_secs_f64().max(0.001),
+                    })
+                };
+                let path = copy_verified(&self.root, p, asset, &name, stop, &report).await?;
                 self.import(vec![path.clone()]).await?;
                 let hash = fingerprint(&path)?;
                 let mut tx = self.db.begin().await?;
@@ -449,7 +713,7 @@ impl Library {
                 sqlx::query("UPDATE transfers SET local_hash=?,status='done',detail='',filename=? WHERE id=?")
                     .bind(hash).bind(&name).bind(id).execute(&mut *tx).await?;
                 tx.commit().await?;
-                Ok::<_, anyhow::Error>(())
+                write_sidecar(&self.root, &name, &post, o.sidecar)
             }
             .await;
             if result.is_ok() {
@@ -461,7 +725,7 @@ impl Library {
                 .err()
                 .map(|e| format!("{e:#}"))
                 .unwrap_or_default();
-            sqlx::query("UPDATE transfers SET status=?,detail=?,filename=? WHERE id=?")
+            sqlx::query("UPDATE transfers SET status=CASE WHEN status='held' THEN status ELSE ? END,detail=?,filename=? WHERE id=?")
                 .bind(state)
                 .bind(detail)
                 .bind(name)
@@ -490,13 +754,67 @@ fn transfer_state(result: &Result<()>, stop: &AtomicBool) -> &'static str {
         "failed"
     }
 }
+// Metadata is a convenience copy. Never replace a file already there.
+fn write_sidecar(root: &Path, name: &str, post: &Post, mode: Sidecar) -> Result<()> {
+    let relative = match mode {
+        Sidecar::Off => return Ok(()),
+        Sidecar::Beside => Path::new(name).with_extension("json"),
+        Sidecar::Folder => PathBuf::from(format!("metadata/{}.json", post.id)),
+    };
+    let dest = root.join(&relative);
+    if dest.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    let mut tmp = part(&ensure_folder(root, &relative)?)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), post)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(dest)
+        .context("Cannot save JSON metadata")?;
+    Ok(())
+}
+fn part(folder: &Path) -> std::io::Result<NamedTempFile> {
+    tempfile::Builder::new().prefix(PART).tempfile_in(folder)
+}
+/// Remove partial files left by a crash. Recent ones may belong to another window.
+fn sweep(folder: &Path) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let old = || {
+            entry
+                .metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok()?.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 3600)
+        };
+        if entry.file_name().to_string_lossy().starts_with(PART) && old() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+/// Create missing parents one by one so links cannot lead outside the stash.
+pub fn ensure_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+    ensure!(valid_relative(relative), "Invalid output path");
+    let mut folder = root.to_owned();
+    for part in relative.parent().context("Missing parent")?.components() {
+        folder.push(part);
+        if !folder.try_exists()? {
+            fs::create_dir(&folder)?;
+        }
+        ensure!(
+            folder.canonicalize()? == folder && folder.is_dir(),
+            "Invalid destination directory"
+        );
+    }
+    Ok(folder)
+}
+
 async fn copy_verified(
     root: &Path,
     provider: &Provider,
     a: &Asset,
     name: &str,
     stop: &AtomicBool,
-    progress: &impl Fn(String),
+    progress: &impl Fn(u64),
 ) -> Result<PathBuf> {
     let relative = Path::new(name);
     ensure!(valid_relative(relative), "Invalid output path");
@@ -519,24 +837,12 @@ async fn copy_verified(
         ensure!(matches(&dest)?, "Destination exists with different content");
         return Ok(dest);
     }
-    let mut folder = root.to_owned();
-    for part in relative.parent().context("Missing parent")?.components() {
-        folder.push(part);
-        if !folder.try_exists()? {
-            fs::create_dir(&folder)?;
-        }
-        ensure!(
-            folder.canonicalize()? == folder && folder.is_dir(),
-            "Invalid destination directory"
-        );
-    }
-    let mut tmp = NamedTempFile::new_in(&folder)?;
+    let mut tmp = part(&ensure_folder(root, relative)?)?;
     if let Some(session) = &provider.session {
         session.save(a, tmp.as_file_mut(), stop, progress).await?;
     } else {
         let mut file = File::open(source)?;
         let mut buffer = [0; 65536];
-        let start = std::time::Instant::now();
         loop {
             if stop.load(Ordering::Relaxed) {
                 bail!("Transfer paused");
@@ -548,11 +854,7 @@ async fn copy_verified(
             write_chunk(&mut tmp, &buffer[..n])?;
             let bytes = tmp.stream_position()?;
             ensure!(bytes <= a.size, "Source changed");
-            progress(format!(
-                "{name}    {}%    {:.1} MiB/s",
-                bytes.saturating_mul(100) / a.size,
-                bytes as f64 / start.elapsed().as_secs_f64().max(0.001) / 1048576.
-            ));
+            progress(bytes);
         }
     }
     tmp.as_file().sync_all()?;
@@ -598,9 +900,13 @@ mod tests {
                 checksum: hex_digest(&path, false)?,
             },
             sample: None,
+            score: Some(7),
+            created: Some("2026-04-18T09:00:00".into()),
+            unavailable: false,
         };
         let p = Provider {
             session: None,
+            quick: false,
             root: dir.path().into(),
             data: Manifest {
                 account: "test".into(),
@@ -618,7 +924,7 @@ mod tests {
         let opts = Options::default();
         db.reconcile(&p, &opts, &stop).await?;
         assert!(
-            db.transfer(&p, &stop, |_| stop.store(true, Ordering::Relaxed))
+            db.transfer(&p, &opts, &stop, |_| stop.store(true, Ordering::Relaxed))
                 .await
                 .is_err()
         );
@@ -628,11 +934,15 @@ mod tests {
         db.db.close().await;
         let db = super::super::open(dir.path()).await?;
         fs::write(p.root.join("one.png"), vec![1u8; 160000])?;
-        db.transfer(&p, &stop, |_| {}).await?;
-        assert!(db.summary().await?.contains("checksum mismatch"));
+        db.transfer(&p, &opts, &stop, |_| {}).await?;
+        assert!(
+            db.queue("failed", 9).await?[0]
+                .detail
+                .contains("checksum mismatch")
+        );
         assert!(!target.exists());
         fs::write(p.root.join("one.png"), vec![42u8; 160000])?;
-        db.transfer(&p, &stop, |_| {}).await?;
+        db.transfer(&p, &opts, &stop, |_| {}).await?;
         assert!(target.exists());
         assert_eq!(db.list().await?[0].tags.len(), 2);
         p.data.posts[0]
@@ -647,7 +957,7 @@ mod tests {
         assert_eq!(fs::read(&target)?, vec![42u8; 160000]);
         fs::remove_file(&target)?;
         db.repair(&p, &stop).await?;
-        db.transfer(&p, &stop, |_| {}).await?;
+        db.transfer(&p, &opts, &stop, |_| {}).await?;
         assert!(target.exists());
         let mut old = p.data.posts[0].clone();
         old.id = 1;
@@ -698,7 +1008,7 @@ mod tests {
             transfer_state(&disk_full, &AtomicBool::new(false)),
             "paused"
         );
-        let (dir, p) = fixture()?;
+        let (_dir, p) = fixture()?;
         let mut o = Options {
             tags: "sky -sea".into(),
             ext: "png".into(),
@@ -706,9 +1016,11 @@ mod tests {
             ..Default::default()
         };
         assert!(p.preview(&o)?.contains("A_B/6.png"));
-        let dest = dir.path().join("export.json");
-        p.export(&dest, &o)?;
-        assert!(p.export(&dest, &o).is_err());
+        o.template = "{year}/{month}/{id}.{ext}".into();
+        assert!(p.preview(&o)?.contains("2026/04/6.png"));
+        o.skip_images = true;
+        assert!(p.preview(&o)?.contains("0 files"));
+        o.skip_images = false;
         o.template = "../{id}.{ext}".into();
         assert!(p.preview(&o).is_err());
         o.max_bytes = 500;
@@ -728,6 +1040,171 @@ mod tests {
         assert!(db.reconcile(&p, &Options::default(), &stop).await.is_err());
         let row:(i64,i64,i64)=sqlx::query_as("SELECT page,(SELECT count(*) FROM transfers),(SELECT active FROM favorites WHERE post_id=6) FROM sync_runs ORDER BY id DESC LIMIT 1").fetch_one(&db.db).await?;
         assert_eq!(row, (1, 101, 1));
+        Ok(())
+    }
+
+    async fn child(dir: &str, source: &str) -> Result<()> {
+        let db = super::super::open(Path::new(dir)).await?;
+        let p = Provider::open(Path::new(source))?;
+        let o = Options::default();
+        let stop = AtomicBool::new(false);
+        db.reconcile(&p, &o, &stop).await?;
+        sqlx::query("INSERT INTO sync_runs(account) VALUES('test')")
+            .execute(&db.db)
+            .await?;
+        // Die between writes, with no destructors or clean shutdown.
+        db.transfer(&p, &o, &stop, |_| std::process::abort()).await
+    }
+    #[tokio::test]
+    async fn killed_process_resumes_from_the_saved_queue() -> Result<()> {
+        if let Ok(dir) = std::env::var("DRAGONSTASH_CRASH_STASH") {
+            return child(&dir, &std::env::var("DRAGONSTASH_CRASH_SOURCE")?).await;
+        }
+        let (source, p) = fixture()?;
+        fs::write(
+            source.path().join("favorites.json"),
+            serde_json::to_vec(&serde_json::json!({"account":"test","posts":p.data.posts}))?,
+        )?;
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "library::sync::tests::killed_process_resumes_from_the_saved_queue",
+            ])
+            .env("DRAGONSTASH_CRASH_STASH", dir.path())
+            .env("DRAGONSTASH_CRASH_SOURCE", source.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(6));
+        let parts = || -> Result<Vec<PathBuf>> {
+            Ok(fs::read_dir(dir.path())?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(PART))
+                .collect())
+        };
+        let left = parts()?;
+        assert_eq!(left.len(), 1);
+        File::open(&left[0])?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+        let db = super::super::open(dir.path()).await?;
+        assert!(db.list().await?.is_empty());
+        assert_eq!(db.queue("queued", 9).await?.len(), 1);
+        let stop = AtomicBool::new(false);
+        let p = Provider::open(source.path())?;
+        db.reconcile(&p, &Options::default(), &stop).await?;
+        assert_eq!(db.history(9).await?[1].status, "interrupted");
+        db.transfer(&p, &Options::default(), &stop, |_| {}).await?;
+        assert!(parts()?.is_empty());
+        let item = &db.list().await?[0];
+        assert!(!item.missing);
+        assert_eq!(
+            item.post.as_ref().map(|p| (p.id, p.score)),
+            Some((6, Some(7)))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quick_scan_unavailable_posts_and_personal_data() -> Result<()> {
+        let (_source, mut p) = fixture()?;
+        let dir = tempfile::tempdir()?;
+        let db = super::super::open(dir.path()).await?;
+        let stop = AtomicBool::new(false);
+        let o = Options {
+            sidecar: Sidecar::Folder,
+            ..Default::default()
+        };
+        db.reconcile(&p, &o, &stop).await?;
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert!(dir.path().join("metadata/6.json").is_file());
+        let id = db.list().await?[0].id;
+        db.tag(&[id], "mine", true).await?;
+        db.note(id, "note").await?;
+        // Quick scans add posts and never conclude that others vanished.
+        let first = p.data.posts[0].clone();
+        p.data.posts = vec![Post {
+            id: 2,
+            ..first.clone()
+        }];
+        p.quick = true;
+        db.reconcile(&p, &o, &stop).await?;
+        assert_eq!(db.known("test").await?, HashSet::from([2, 6]));
+        let run = &db.history(1).await?[0];
+        assert!(run.quick && run.status == "complete" && run.fresh == 1);
+        // A withdrawn file is still a favorite and keeps its saved record.
+        p.quick = false;
+        p.data.posts = vec![Post {
+            unavailable: true,
+            tags: BTreeMap::from([("general".into(), vec!["new".into()])]),
+            ..first
+        }];
+        db.reconcile(&p, &o, &stop).await?;
+        assert_eq!(db.known("test").await?, HashSet::from([6]));
+        let item = &db.list().await?[0];
+        assert!(!item.missing && item.note == "note");
+        assert!(item.tags.contains(&("general".into(), "new".into())));
+        assert!(item.tags.contains(&("personal".into(), "mine".into())));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reorganize_previews_then_moves_without_loss() -> Result<()> {
+        let (_source, p) = fixture()?;
+        let dir = tempfile::tempdir()?;
+        let db = super::super::open(dir.path()).await?;
+        let stop = AtomicBool::new(false);
+        let mut o = Options {
+            sidecar: Sidecar::Beside,
+            ..Default::default()
+        };
+        db.reconcile(&p, &o, &stop).await?;
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert!(db.plan_moves(&o).await?.0.is_empty());
+        o.template = "{artist}/{id}.{ext}".into();
+        fs::create_dir(dir.path().join("A_B"))?;
+        fs::write(dir.path().join("A_B/6.png"), b"unrelated")?;
+        let (plan, skipped) = db.plan_moves(&o).await?;
+        assert_eq!((plan.len(), skipped), (0, 1));
+        fs::remove_file(dir.path().join("A_B/6.png"))?;
+        let (plan, _) = db.plan_moves(&o).await?;
+        assert!(dir.path().join("6 - A_B.png").exists());
+        assert_eq!(db.apply_moves(&plan, &stop).await?, 1);
+        assert_eq!(fs::read(dir.path().join("A_B/6.png"))?, vec![42u8; 160000]);
+        assert!(dir.path().join("A_B/6.json").is_file());
+        let item = &db.list().await?[0];
+        assert!(!item.missing && item.path == Path::new("A_B/6.png"));
+        db.repair(&p, &stop).await?;
+        assert_eq!(db.queue("done", 9).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hold_prioritize_and_hide() -> Result<()> {
+        let (_source, mut p) = fixture()?;
+        let first = p.data.posts[0].clone();
+        p.data.posts.push(Post { id: 7, ..first });
+        let dir = tempfile::tempdir()?;
+        let db = super::super::open(dir.path()).await?;
+        let stop = AtomicBool::new(false);
+        let o = Options::default();
+        db.reconcile(&p, &o, &stop).await?;
+        assert_eq!(db.estimate("test", &o).await?, (2, 320000));
+        let file = dir.path().join("export.json");
+        assert_eq!(db.export("test", &file, &o).await?, 2);
+        assert!(db.export("test", &file, &o).await.is_err());
+        let jobs = db.queue("", 9).await?;
+        db.hold(jobs[0].id).await?;
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert_eq!(db.queue("held", 9).await?[0].id, jobs[0].id);
+        db.retry(Some(jobs[0].id)).await?;
+        assert_eq!(db.queue("", 9).await?[0].id, jobs[0].id);
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert_eq!(db.counts().await?, vec![("done".to_owned(), 2)]);
+        db.clear_done().await?;
+        assert!(db.queue("", 9).await?.is_empty());
+        assert!(db.list().await?[0].post.is_some());
         Ok(())
     }
 }

@@ -42,6 +42,32 @@ fn dimensions(width: i32, height: i32, max_pixels: i64) -> Result<()> {
     Ok(())
 }
 
+/// Pixel size from headers only. May start ffprobe, so never call it on GTK.
+pub fn size(path: &Path) -> Option<(i32, i32)> {
+    if let Some((_, w, h)) = Pixbuf::file_info(path) {
+        return Some((w, h));
+    }
+    let mut text = String::new();
+    run(
+        "ffprobe",
+        path,
+        &[
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+        ],
+    )
+    .ok()?
+    .take(64)
+    .read_to_string(&mut text)
+    .ok()?;
+    let (w, h) = text.lines().next()?.split_once(',')?;
+    Some((w.parse().ok()?, h.trim_end_matches(',').parse().ok()?))
+}
+
 pub fn decode(path: &Path, size: i32) -> Result<Preview> {
     ensure!((1..=4096).contains(&size), "Invalid preview size");
     ensure!(path.is_file(), "Missing or nonregular media");

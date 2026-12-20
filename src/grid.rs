@@ -1,4 +1,5 @@
 use super::*;
+use crate::widgets::*;
 use scheduler::{Job, Motion, Request, Source, Ticket};
 use std::collections::HashMap;
 
@@ -13,7 +14,6 @@ pub struct Tiles {
     pointer: Cell<Option<usize>>,
     pressure: Cell<bool>,
     rebuild: Cell<Option<u32>>,
-    viewing: Cell<bool>,
 }
 
 pub struct Binding {
@@ -23,6 +23,8 @@ pub struct Binding {
     pub quality: i32,
     texture: Option<gdk::MemoryTexture>,
     badge: Option<gtk::Label>,
+    moving: bool,
+    badged: bool,
     error: Option<gtk::Label>,
     failed: bool,
     missed: bool,
@@ -54,12 +56,15 @@ fn inner<T: IsA<gtk::Widget>>(o: &gtk::Overlay, n: usize) -> T {
     child.downcast().unwrap()
 }
 fn overlay(obj: &glib::Object) -> gtk::Overlay {
-    obj.downcast_ref::<gtk::ListItem>()
+    let child = obj
+        .downcast_ref::<gtk::ListItem>()
         .unwrap()
         .child()
-        .unwrap()
+        .unwrap();
+    // List rows wrap the tile in a box with text columns.
+    child
         .downcast()
-        .unwrap()
+        .unwrap_or_else(|row| row.first_child().unwrap().downcast().unwrap())
 }
 fn key(o: &gtk::Overlay) -> usize {
     o.as_ptr() as usize
@@ -86,31 +91,20 @@ impl Explorer {
             quality: 0,
             texture: None,
             badge: None,
+            moving: false,
+            badged: false,
             error: None,
             failed: row.missing,
             missed: false,
         }
     }
-    pub fn inspect(&self) {
-        let selected = self.selection.selected_item().as_ref().map(item);
-        let picture = self.get::<gtk::Picture>("preview");
-        let name = self.get::<gtk::Label>("filename");
-        let info = self.get::<gtk::Label>("metadata");
-        self.tiles.bound.borrow_mut().remove(&0);
+    /// Show the selected file in the inspector, starting from its tile.
+    pub fn preview(&self, row: Option<&Item>) {
+        let picture = self.inspector.picture.clone();
         picture.set_paintable(gdk::Paintable::NONE);
-        self.search.inspect(selected.as_ref());
-        if let Some(row) = selected {
-            name.set_label(&row.path.to_string_lossy());
-            info.set_label(&format!(
-                "Library ID   #{}\n\n{}",
-                row.id,
-                if row.missing {
-                    "Missing file"
-                } else {
-                    "Available locally"
-                }
-            ));
-            let mut b = self.binding(&row, picture);
+        self.tiles.bound.borrow_mut().remove(&0);
+        if let Some(row) = row {
+            let mut b = self.binding(row, picture);
             let mut bound = self.tiles.bound.borrow_mut();
             if let Some(tile) = bound.values().find(|t| t.source == b.source) {
                 b.texture = tile.texture.clone();
@@ -118,19 +112,66 @@ impl Explorer {
                 b.quality = tile.quality;
             }
             bound.insert(0, b);
-        } else {
-            name.set_label("Select a file");
-            info.set_label("");
         }
         self.schedule();
     }
-    pub fn install_grid(&self) {
+    /// Rebuild tiles after a size, layout or badge change.
+    pub fn retile(&self) {
+        let cfg = self.settings.borrow();
         let grid = self.get::<gtk::GridView>("grid");
+        if cfg.list {
+            grid.add_css_class("rows");
+        } else {
+            grid.remove_css_class("rows");
+        }
+        drop(cfg);
+        self.fit_columns();
+        if self.root.borrow().is_some() {
+            let at = self.current();
+            grid.set_factory(Some(&self.factory()));
+            if let Some(at) = at {
+                grid.scroll_to(at, gtk::ListScrollFlags::NONE, None);
+            }
+        } else {
+            grid.set_factory(Some(&self.factory()));
+        }
+    }
+    /// GTK keeps about 30 rows of the maximum column count alive, so never
+    /// allow more columns than the window can show.
+    fn fit_columns(&self) {
+        let cfg = self.settings.borrow();
+        let width = self.get::<gtk::ScrolledWindow>("gallery").width() - 14;
+        let columns = if cfg.list {
+            1
+        } else {
+            (width / (cfg.tile + cfg.gap)).clamp(1, 40) as u32
+        };
+        let grid = self.get::<gtk::GridView>("grid");
+        if width > 0 && grid.max_columns() != columns {
+            grid.set_max_columns(columns);
+        }
+    }
+    fn blurred(&self, row: &Item) -> bool {
+        match self.settings.borrow().blur {
+            0 => false,
+            1 => row
+                .post
+                .as_ref()
+                .is_some_and(|p| p.rating.as_deref() != Some("s")),
+            _ => true,
+        }
+    }
+    fn factory(&self) -> gtk::SignalListItemFactory {
+        let (list, tile) = {
+            let cfg = self.settings.borrow();
+            (cfg.list, if cfg.list { 44 } else { cfg.tile })
+        };
         let factory = gtk::SignalListItemFactory::new();
         let s = self.clone();
         factory.connect_setup(move |_, obj| {
             let o = gtk::Overlay::new();
-            o.set_size_request(172, 172);
+            o.set_size_request(tile, tile);
+            o.set_overflow(gtk::Overflow::Hidden);
             let picture = gtk::Picture::new();
             picture.set_content_fit(gtk::ContentFit::Cover);
             o.add_overlay(&picture);
@@ -140,11 +181,17 @@ impl Explorer {
             badge.set_valign(gtk::Align::End);
             o.add_overlay(&badge);
             o.add_overlay(&gtk::Label::new(None));
-            let check = gtk::Image::from_icon_name("object-select-symbolic");
+            let check = icon("check");
             check.set_halign(gtk::Align::Start);
             check.set_valign(gtk::Align::Start);
             check.add_css_class("check");
             o.add_overlay(&check);
+            let name = gtk::Label::builder()
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .valign(gtk::Align::Start)
+                .css_classes(["tile-name"])
+                .build();
+            o.add_overlay(&name);
             let id = key(&o);
             let motion = gtk::EventControllerMotion::new();
             let a = s.clone();
@@ -156,9 +203,33 @@ impl Explorer {
                 }
             });
             o.add_controller(motion);
-            obj.downcast_ref::<gtk::ListItem>()
-                .unwrap()
-                .set_child(Some(&o));
+            let menu = gtk::GestureClick::builder().button(3).build();
+            let a = s.clone();
+            menu.connect_pressed(move |g, _, _, _| {
+                if let Some(at) = a.tiles.bound.borrow().get(&id).map(|b| b.ticket.id) {
+                    a.select_for_menu(at);
+                }
+                if let Some(w) = g.widget() {
+                    popup(&w, a.item_menu());
+                }
+            });
+            o.add_controller(menu);
+            let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            if list {
+                let r = hbox(12);
+                r.add_css_class("file-row");
+                r.append(&o);
+                for (width, class) in [(0, "setting-title"), (70, "subtle"), (84, "subtle")] {
+                    let l = label("", &[class]);
+                    l.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    l.set_hexpand(width == 0);
+                    l.set_width_request(width);
+                    r.append(&l);
+                }
+                li.set_child(Some(&r));
+            } else {
+                li.set_child(Some(&o));
+            }
         });
         let s = self.clone();
         factory.connect_bind(move |_, obj| {
@@ -167,9 +238,41 @@ impl Explorer {
             let mut b = s.binding(&row, inner(&o, 0));
             let badge: gtk::Label = inner(&o, 1);
             let error: gtk::Label = inner(&o, 2);
-            badge.set_label("▶");
-            badge.set_visible(media::is_video(&row.path) && !row.missing);
-            error.set_label(if row.missing { "Missing file" } else { "" });
+            let cfg = s.settings.borrow();
+            let gif = row.kind() == library::Kind::Gif;
+            badge.set_label(if gif { "GIF" } else { "▶" });
+            let moving = row.kind() != library::Kind::Image && !row.missing;
+            b.moving = moving;
+            b.badged = !list && if gif { cfg.gif_badges } else { cfg.durations };
+            badge.set_visible(moving && b.badged);
+            let name: gtk::Label = inner(&o, 4);
+            let file = row.path.file_name().unwrap_or_default().to_string_lossy();
+            name.set_label(&file);
+            name.set_visible(cfg.filenames && !list);
+            drop(cfg);
+            if s.blurred(&row) {
+                b.picture.add_css_class("blurred");
+            } else {
+                b.picture.remove_css_class("blurred");
+            }
+            if list {
+                let texts = [
+                    row.path.to_string_lossy().into_owned(),
+                    file.rsplit('.').next().unwrap_or_default().to_uppercase(),
+                    bytes(row.size),
+                ];
+                let mut next = o.next_sibling();
+                for text in texts {
+                    let l = next.and_downcast::<gtk::Label>().unwrap();
+                    l.set_label(&text);
+                    next = l.next_sibling();
+                }
+            }
+            error.set_label(match row.missing {
+                true if list => "!",
+                true => "Missing file",
+                false => "",
+            });
             b.badge = Some(badge);
             b.error = Some(error);
             o.set_tooltip_text(Some(&row.path.to_string_lossy()));
@@ -187,35 +290,13 @@ impl Explorer {
             }
             s.schedule();
         });
-        grid.set_factory(Some(&factory));
+        factory
+    }
+    pub fn install_grid(&self) {
+        let grid = self.get::<gtk::GridView>("grid");
         grid.set_model(Some(&self.selection));
         let s = self.clone();
-        grid.connect_activate(move |grid, pos| {
-            s.stop_hover();
-            s.selection.set_selected(pos);
-            let items = (0..s.filtered.n_items())
-                .map(|i| item(&s.filtered.item(i).unwrap()))
-                .collect();
-            let grid = grid.clone();
-            let select = s.selection.clone();
-            s.tiles.viewing.set(true);
-            s.pool.submit(vec![]);
-            let state = s.clone();
-            viewer::show(
-                &s.get("window"),
-                items,
-                s.root.borrow().clone().unwrap(),
-                pos as usize,
-                s.get::<gtk::Picture>("preview").paintable(),
-                s.settings.borrow().clone(),
-                move |i| {
-                    state.tiles.viewing.set(false);
-                    state.schedule();
-                    select.set_selected(i as u32);
-                    grid.scroll_to(i as u32, gtk::ListScrollFlags::FOCUS, None);
-                },
-            );
-        });
+        grid.connect_activate(move |_, pos| s.open_viewer(pos));
         let adj = self.get::<gtk::ScrolledWindow>("gallery").vadjustment();
         let s = self.clone();
         adj.connect_value_changed(move |a| {
@@ -306,7 +387,7 @@ impl Explorer {
             && b.ticket == ticket
             && b.picture.is_mapped()
             && !b.failed
-            && b.badge.as_ref().is_some_and(|l| l.is_visible())
+            && b.moving
         {
             self.tiles.hover.replace(Some((
                 id,
@@ -338,9 +419,10 @@ impl Explorer {
         self.schedule();
     }
     fn dispatch(&self) {
-        if self.tiles.viewing.get() {
+        if self.viewer.borrow().is_some() {
             return;
         }
+        self.fit_columns();
         let gallery = self.get::<gtk::ScrolledWindow>("gallery");
         let motion = self.tiles.motion.get();
         let cfg = self.settings.borrow();
@@ -349,7 +431,7 @@ impl Explorer {
         let idle = time >= motion.until
             && !self.tiles.pressure.get()
             && self.tiles.hover.borrow().is_none()
-            && self.get::<gtk::Button>("open").is_sensitive();
+            && !self.working.get();
         for (&id, b) in self.tiles.bound.borrow().iter() {
             if id == 0 {
                 if let Some(r) = b.ask(0, 512, false) {
@@ -385,7 +467,7 @@ impl Explorer {
                 } else {
                     cfg.rows.min(1)
                 };
-                if distance < rows as f32 * 176.
+                if distance < rows as f32 * (rect.height() + cfg.gap as f32)
                     && let Some(r) = b.ask(2 + distance as u32, size, false)
                 {
                     batch.push(r);
@@ -464,8 +546,12 @@ impl Explorer {
                     b.texture = Some(texture);
                     b.quality = job.size;
                     if let Some(label) = &b.badge {
-                        label.set_visible(p.badge.is_some());
-                        label.set_label(p.badge.as_deref().unwrap_or(""));
+                        // The decoded bytes decide, whatever the extension says.
+                        b.moving = p.badge.is_some();
+                        label.set_visible(b.moving && b.badged);
+                        if label.label() != "GIF" {
+                            label.set_label(&format!("▷ {}", p.badge.as_deref().unwrap_or("")));
+                        }
                     }
                 }
                 Err(_) if job.cached_only => b.missed = true,
@@ -474,7 +560,7 @@ impl Explorer {
                     if let Some(label) = &b.error {
                         label.set_label("No preview");
                     } else {
-                        self.get::<gtk::Label>("metadata").set_label(e);
+                        self.inspector.meta.set_label(e);
                     }
                 }
             }
@@ -490,9 +576,7 @@ impl Explorer {
             .bound
             .borrow()
             .iter()
-            .filter(|(_, b)| {
-                b.picture.is_mapped() && b.badge.as_ref().is_some_and(|l| l.is_visible())
-            })
+            .filter(|(_, b)| b.picture.is_mapped() && b.moving)
             .map(|(&id, b)| (id, b.ticket))
             .collect();
         assert_eq!(candidates.len(), 2);

@@ -22,6 +22,14 @@ struct Record {
     rating: String,
     tags: BTreeMap<String, Vec<String>>,
     file: RemoteFile,
+    #[serde(default)]
+    score: Option<Score>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+#[derive(Deserialize)]
+struct Score {
+    total: i64,
 }
 #[derive(Deserialize)]
 struct RemoteFile {
@@ -148,7 +156,12 @@ impl ClientSession {
         }
         bail!("Provider busy. Retry later.")
     }
-    async fn favorites(&self, key: &str, stop: &AtomicBool) -> Result<Vec<Post>> {
+    async fn favorites(
+        &self,
+        key: &str,
+        known: Option<&HashSet<i64>>,
+        stop: &AtomicBool,
+    ) -> Result<Vec<Post>> {
         ensure!(!key.is_empty(), "Enter the API key");
         let mut posts = Vec::new();
         let mut seen = HashSet::new();
@@ -176,23 +189,26 @@ impl ClientSession {
             if records.is_empty() {
                 return Ok(posts);
             }
+            let familiar = known.is_some_and(|known| records.iter().all(|r| known.contains(&r.id)));
             for r in records {
                 ensure!(
                     r.id > 0 && seen.insert(r.id),
                     "Favorites changed during pagination. Retry the full scan."
                 );
                 let file = r.file;
-                let url = file.url.context(
-                    "Some files are unavailable. Scan incomplete, previous favorites retained.",
-                )?;
-                check_url(&url)?;
-                let digest = file.md5.context("No original checksum")?;
-                ensure!(
-                    digest.len() == 32 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
-                    "Invalid checksum"
-                );
-                let size = file.size.context("Missing original size")?;
-                ensure!((1..=8_589_934_592).contains(&size), "Unsupported file size");
+                // Deleted posts stay in the favorites list without a file.
+                let unavailable = file.url.is_none() || file.md5.is_none() || file.size.is_none();
+                let url = file.url.unwrap_or_default();
+                let digest = file.md5.unwrap_or_default();
+                let size = file.size.unwrap_or_default();
+                if !unavailable {
+                    check_url(&url)?;
+                    ensure!(
+                        digest.len() == 32 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+                        "Invalid checksum"
+                    );
+                    ensure!((1..=8_589_934_592).contains(&size), "Unsupported file size");
+                }
                 posts.push(Post {
                     id: r.id,
                     rating: r.rating,
@@ -203,7 +219,13 @@ impl ClientSession {
                         checksum: digest,
                     },
                     sample: None,
+                    score: r.score.map(|s| s.total),
+                    created: r.created_at,
+                    unavailable,
                 });
+            }
+            if familiar {
+                return Ok(posts);
             }
         }
         bail!("Bulk threshold reached. No removals applied. Use provider exports.")
@@ -213,7 +235,7 @@ impl ClientSession {
         a: &Asset,
         out: &mut File,
         stop: &AtomicBool,
-        progress: &impl Fn(String),
+        progress: &impl Fn(u64),
     ) -> Result<()> {
         use md5::{Digest, Md5};
         let url = check_url(&a.name)?;
@@ -223,18 +245,13 @@ impl ClientSession {
         }
         let mut hash = Md5::new();
         let mut n = 0;
-        let start = Instant::now();
         while let Some(data) = response.chunk().await? {
             ensure!(!stop.load(Ordering::Relaxed), "Paused");
             n += data.len() as u64;
             ensure!(n <= a.size, "Unexpected response length");
             hash.update(&data);
             out.write_all(&data)?;
-            progress(format!(
-                "{}%   {:.1} MiB/s",
-                n * 100 / a.size,
-                n as f64 / start.elapsed().as_secs_f64().max(0.001) / 1048576.
-            ));
+            progress(n);
         }
         ensure!(
             n == a.size && format!("{:x}", hash.finalize()) == a.checksum,
@@ -245,12 +262,18 @@ impl ClientSession {
 }
 
 impl Provider {
-    pub async fn connect(user: &str, key: &str, scan: bool, stop: &AtomicBool) -> Result<Self> {
+    /// Without a key only queued media transfers are possible. `known` limits
+    /// the scan to pages that contain new favorites.
+    pub async fn connect(
+        user: &str,
+        key: Option<&str>,
+        known: Option<&HashSet<i64>>,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
         let client = ClientSession::new(user)?;
-        let posts = if scan {
-            client.favorites(key, stop).await?
-        } else {
-            vec![]
+        let posts = match key {
+            Some(key) => client.favorites(key, known, stop).await?,
+            None => vec![],
         };
         Ok(Self {
             root: PathBuf::new(),
@@ -259,6 +282,7 @@ impl Provider {
                 posts,
             },
             session: Some(client),
+            quick: known.is_some(),
         })
     }
 }
@@ -302,16 +326,37 @@ mod tests {
             ),
             ("200 OK", r#"{"posts":[]}"#),
         ])?;
-        assert_eq!(c.favorites("fixture", &stop).await?.len(), 1);
+        assert_eq!(c.favorites("fixture", None, &stop).await?.len(), 1);
         let c = server(vec![("401 Unauthorized", "")])?;
         assert!(
-            c.favorites("fixture", &stop)
+            c.favorites("fixture", None, &stop)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("Authentication")
         );
         assert!(check_url("https://example.com/data/a.png").is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn quick_scan_stops_at_known_posts_and_keeps_deleted_ones() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let c = server(vec![
+            (
+                "200 OK",
+                r#"{"posts":[{"id":9,"rating":"e","tags":{},"score":{"up":3,"down":-1,"total":2},"created_at":"2026-04-18T10:00:00.000-04:00","file":{"url":null,"size":10,"md5":"00000000000000000000000000000000"}}]}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"posts":[{"id":4,"rating":"s","tags":{},"file":{"url":"https://static1.e621.net/data/a.png","size":1000,"md5":"00000000000000000000000000000000"}}]}"#,
+            ),
+        ])?;
+        let posts = c
+            .favorites("fixture", Some(&HashSet::from([4])), &stop)
+            .await?;
+        assert_eq!(posts.len(), 2);
+        assert!(posts[0].unavailable && !posts[1].unavailable);
+        assert_eq!(posts[0].score, Some(2));
         Ok(())
     }
 }

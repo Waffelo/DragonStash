@@ -5,73 +5,123 @@ Adw.ApplicationWindow window {
   title: "DragonStash";
   default-width: 1200;
   default-height: 820;
+  width-request: 560;
+  height-request: 360;
   content: Box {
     orientation: vertical;
-    HeaderBar {
+    HeaderBar header {
       styles ["toolbar"]
-      [start] ToggleButton nav_toggle { icon-name: "sidebar-show-symbolic"; active: true; tooltip-text: "Library sidebar"; }
-      [start] Button open { label: "Open stash"; tooltip-text: "Choose or create a stash folder"; }
-      [title] SearchEntry search { placeholder-text: "Search files"; width-request: 240; }
-      [end] ToggleButton details_toggle { icon-name: "document-properties-symbolic"; active: true; tooltip-text: "Inspector"; }
-      [end] Button import { label: "Import"; sensitive: false; styles ["accent-button"] }
+      [start] Box brand { spacing: 9; }
+      [start] ToggleButton nav_toggle { active: true; styles ["flat"] }
+      [start] Button refresh { sensitive: false; styles ["flat"] }
+      [start] Button back { visible: false; styles ["flat"] }
+      [title] Stack title_stack {
+        hhomogeneous: false;
+        StackPage {
+          name: "search";
+          child: Box search_box {
+            styles ["search-box"]
+            SearchEntry search { width-request: 440; hexpand: true; }
+            Button filter_help { styles ["flat"] }
+          };
+        }
+        StackPage {
+          name: "title";
+          child: Label page_title { ellipsize: middle; max-width-chars: 44; styles ["heading"] };
+        }
+      }
+      [end] Box {
+        spacing: 4;
+        Box viewer_tools { spacing: 2; visible: false; }
+        ToggleButton details_toggle { active: true; styles ["flat", "accent-toggle"] }
+        Button menu { styles ["flat"] }
+      }
     }
-    Paned {
+    Overlay floating {
       vexpand: true;
-      position: 200;
-      resize-start-child: false;
-      start-child: Box nav {
-        orientation: vertical;
-        spacing: 6;
-        styles ["panel"]
-        Label { label: "DragonStash"; xalign: 0; styles ["title-3"] }
-        Label { label: "LIBRARY"; xalign: 0; margin-top: 20; styles ["caption","dim-label"] }
-        ToggleButton all { label: "All files"; active: true; }
-        ToggleButton missing { label: "Missing"; group: all; }
-        Box { vexpand: true; }
-        Button downloads { label: "Sync & downloads"; sensitive: false; }
-        Button settings { label: "Preferences"; sensitive: false; }
-        Button refresh { label: "Refresh"; sensitive: false; }
-      };
-      end-child: Paned {
-        position: 719;
-        resize-end-child: false;
-        start-child: Box {
+      child: Paned outer {
+        position: 200;
+        resize-start-child: false;
+        shrink-start-child: false;
+        start-child: Box nav {
           orientation: vertical;
-          Label heading { label: "Explorer"; xalign: 0; margin-start: 10; margin-top: 9; margin-bottom: 7; styles ["heading"] }
-          Stack stack {
-            vexpand: true;
-            Label empty { label: "Open a folder to create or browse a stash"; wrap: true; justify: center; styles ["dim-label"] }
-            ScrolledWindow gallery {
-              hscrollbar-policy: never;
-              GridView grid {
-                min-columns: 1;
-                max-columns: 6;
-              }
-            }
-          }
-        };
-        end-child: Box inspector {
-          orientation: vertical;
-          spacing: 10;
-          styles ["panel"]
-          Label { label: "Inspector"; xalign: 0; styles ["title-4"] }
-          AspectFrame {
-            height-request: 150;
-            ratio: 1;
-            obey-child: false;
-            child: Picture preview { can-shrink: true; };
-          }
-          Label filename { label: "Select a file"; wrap: true; wrap-mode: word_char; xalign: 0; selectable: true; styles ["heading"] }
-          Separator {}
-          Label metadata { xalign: 0; wrap: true; selectable: true; styles ["dim-label"] }
+          width-request: 180;
+          styles ["panel", "nav"]
           ScrolledWindow {
             vexpand: true;
             hscrollbar-policy: never;
-            Box tag_box { orientation: vertical; spacing: 6; }
+            child: Box nav_library { orientation: vertical; };
           }
+          Box nav_manage { orientation: vertical; }
+          ProgressBar storage { styles ["storage"] }
+          Label storage_label { xalign: 0; styles ["subtle", "storage-label"] }
+        };
+        end-child: Stack sections {
+          hhomogeneous: false;
+          vhomogeneous: false;
+          StackPage {
+            name: "library";
+            child: Paned library {
+              position: 719;
+              resize-end-child: false;
+              shrink-end-child: false;
+              start-child: Stack center {
+                hhomogeneous: false;
+                vhomogeneous: false;
+                StackPage {
+                  name: "gallery";
+                  child: Box {
+                    orientation: vertical;
+                    Box toolbar {
+                      spacing: 8;
+                      styles ["library-head"]
+                      Label heading { label: "All media"; ellipsize: end; xalign: 0; styles ["library-title"] }
+                      Label item_count { styles ["subtle"] }
+                      Box { hexpand: true; }
+                    }
+                    Stack stack {
+                      vexpand: true;
+                      Box empty {
+                        orientation: vertical;
+                        spacing: 12;
+                        valign: center;
+                        halign: center;
+                        Label empty_label { wrap: true; justify: center; styles ["subtle"] }
+                        Button empty_action { halign: center; styles ["accent-button"] }
+                      }
+                      ScrolledWindow gallery {
+                        hscrollbar-policy: never;
+                        GridView grid {
+                          min-columns: 1;
+                          max-columns: 4;
+                          enable-rubberband: true;
+                        }
+                      }
+                    }
+                  };
+                }
+                StackPage { name: "viewer"; child: Box viewer_slot {}; }
+              };
+              end-child: Box inspector {
+                orientation: vertical;
+                width-request: 250;
+                styles ["panel", "inspector"]
+              };
+            };
+          }
+          StackPage { name: "downloads"; child: Box downloads_page { orientation: vertical; }; }
+          StackPage { name: "sync"; child: Box sync_page { orientation: vertical; }; }
+          StackPage { name: "preferences"; child: Box preferences_page { orientation: vertical; }; }
         };
       };
     }
-    Label status { label: "No stash open"; xalign: 0; ellipsize: middle; styles ["status"] }
+    Box status_bar {
+      spacing: 10;
+      styles ["status"]
+      Box connection { spacing: 7; width-request: 190; }
+      Label status { label: "No stash open"; xalign: 0; hexpand: true; ellipsize: middle; }
+      Box size_box { spacing: 6; }
+      Label last_sync { xalign: 1; margin-start: 24; styles ["subtle"] }
+    }
   };
 }

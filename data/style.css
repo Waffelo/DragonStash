@@ -1,15 +1,111 @@
-window {background: #171717; color: #eee;}
-headerbar {background: #1d1d1d; min-height:44px; padding:0 8px;}
-button, entry {border-radius:3px;}
-.accent-button {background:#ff8a3d; color:#171717; font-weight:bold;}
-.panel {background:#1d1d1d; padding:16px 12px;}
-.panel button {min-height:26px;}
-.panel button:checked {background:#493225; color:#ffad75;}
-.status {background:#1d1d1d; padding:6px 12px; font-size:12px;}
-gridview {padding:2px; background:#171717;}
-gridview > child {padding:0; margin:2px; border-radius:0; background:#242424;}
-gridview > child:selected {outline:3px solid #ff8a3d; outline-offset:-3px;}
-gridview > child .check {opacity:0; background:#ff8a3d; color:#171717; margin:5px; padding:3px; border-radius:3px;}
-gridview > child:selected .check {opacity:1;}
+/* Colors named ds_* are generated from Preferences. */
+window {background:@ds_bg; color:@ds_text;}
+headerbar.toolbar {background:@ds_head; min-height:43px; padding:0 8px; border-bottom:1px solid @ds_line; box-shadow:none;}
+button, entry, dropdown > button, spinbutton {border-radius:3px;}
+button:focus-visible, dropdown > button:focus-visible, switch:focus-visible, entry:focus-within {outline:2px solid @ds_accent; outline-offset:-2px;}
+.brand-name {font-weight:bold;}
+.logo {color:@ds_accent;}
+.accent-toggle:checked {color:@ds_accent; background:none;}
+.accent-button {background:@ds_accent; color:#171717; font-weight:bold;}
+.accent-button:hover {background:lighter(@ds_accent);}
+.accent-text {color:@ds_accent; font-weight:bold;}
+.subtle {color:@ds_dim;}
+.mono {font-family:monospace;}
+.good {color:@ds_good;}
+.bad {color:@ds_bad;}
+.search-box {background:@ds_field; border-radius:3px;}
+.search-box searchentry, .search-box entry {background:none; min-height:30px; outline:none; box-shadow:none;}
+.search-box button {min-height:24px; min-width:26px; padding:2px 6px;}
 
-.duration {background:alpha(black,0.82);color:white;padding:2px 6px;margin:6px;border-radius:3px;font-size:12px;font-weight:bold;}
+.panel {background:@ds_panel;}
+.nav {border-right:1px solid @ds_line;}
+.nav-title {color:@ds_dim; font-weight:600; font-size:0.92em;}
+.nav-head {padding:0 8px 0 13px; min-height:28px; margin-top:10px;}
+.nav-head button {min-height:20px; min-width:20px; padding:2px;}
+.nav-row {min-height:@ds_rowpx; padding:0 13px 0 10px; border-radius:0; border-left:3px solid transparent; font-weight:normal; background:none;}
+.nav-row:hover {background:alpha(@ds_text,0.06);}
+.nav-row:checked {background:alpha(@ds_accent,0.2); color:@ds_accent; border-left-color:@ds_accent;}
+.nav-row:checked label {font-weight:bold;}
+.nav-row .count {color:@ds_dim; font-weight:normal;}
+.nav-row:checked .count {color:@ds_accent; font-weight:normal;}
+.storage {margin:14px 13px 6px;}
+.storage trough, .storage progress {min-height:4px; border-radius:2px;}
+.storage-label {margin:0 13px 8px;}
+progressbar progress {background:@ds_accent;}
+scale highlight {background:@ds_accent;}
+switch:checked {background:@ds_accent;}
+switch:checked > slider {background:#24170e;}
+
+.library-head {min-height:42px; padding:0 10px 0 12px;}
+.library-title {font-size:1.2em; font-weight:bold;}
+.library-head button {min-height:26px; padding:2px 8px;}
+.library-head togglebutton:checked, .library-head button.toggle:checked {color:@ds_accent; background:alpha(@ds_accent,0.2);}
+.library-head dropdown > button {background:none;}
+gridview {background:@ds_bg; padding:0 7px;}
+gridview > child {padding:0; margin:@ds_gappx; border-radius:@ds_cornerpx; background:@ds_tile;}
+gridview > child:selected {outline:3px solid @ds_accent; outline-offset:-3px; background:@ds_tile;}
+gridview > child picture {border-radius:@ds_cornerpx;}
+gridview > child .check {opacity:0; background:@ds_accent; color:#171717; margin:6px; padding:2px; border-radius:3px;}
+gridview > child:selected .check {opacity:1;}
+gridview.rows > child {background:none; margin:0; border-bottom:1px solid @ds_line; border-radius:0;}
+gridview.rows > child:selected {background:alpha(@ds_accent,0.14); outline-width:1px; outline-offset:-1px;}
+gridview.rows .check {margin:2px;}
+.file-row {padding:4px 8px;}
+.duration {background:alpha(black,0.82); color:white; padding:2px 7px; margin:5px; border-radius:3px; font-size:0.85em; font-weight:bold;}
+.tile-name {background:alpha(black,0.72); color:white; padding:2px 6px; font-size:0.85em;}
+.blurred {filter:blur(22px);}
+.hide-media picture {filter:blur(30px);}
+
+.inspector {border-left:1px solid @ds_line;}
+.inspector-head {min-height:41px; padding:0 8px 0 13px; border-bottom:1px solid @ds_line;}
+.inspector-body {padding:10px 13px 6px;}
+.post-title {font-size:1.12em; font-weight:bold;}
+.inspector button.flat {min-height:22px; min-width:22px; padding:1px 4px;}
+.star:checked, .star {color:@ds_accent; background:none;}
+.tag-head {background:@ds_raised; padding:0 13px; min-height:28px; border-radius:0; font-weight:bold;}
+.inspector button.tag-head {min-height:28px; padding:0 13px 0 8px;}
+.tag-row button.tag {padding:0 13px 0 20px; min-height:24px; font-weight:normal; border-radius:0;}
+.tag-row .minus {opacity:0;}
+.tag-row:hover .minus, .tag-row .minus:focus {opacity:1;}
+.tag-artist {color:#f0958f;} .tag-species {color:#eeb765;} .tag-general {color:#84b9ee;}
+.tag-character {color:#8bcf8f;} .tag-copyright {color:#d79be8;} .tag-personal {color:@ds_accent;}
+.light .tag-artist {color:#a8322b;} .light .tag-species {color:#85530a;} .light .tag-general {color:#1d5c9c;}
+.light .tag-character {color:#256b2b;} .light .tag-copyright {color:#7d3196;}
+textview.note {background:@ds_field; border-radius:3px; padding:6px;}
+.add-tag {padding:8px 10px;}
+
+.page-head {padding:0 24px; min-height:64px;}
+.page-title {font-size:1.5em; font-weight:bold;}
+.tabs {background:@ds_panel; padding:0 20px; min-height:40px;}
+.tabs button {border-radius:0; background:none; padding:0 4px; margin-right:10px; border-bottom:3px solid transparent; border-top:3px solid transparent; font-weight:bold;}
+.tabs button:checked {color:@ds_accent; border-bottom-color:@ds_accent;}
+.page-body {padding:18px 24px 24px;}
+.section-title {font-size:1.08em; font-weight:bold; margin-top:8px;}
+.settings, .side-card {background:@ds_card;}
+.side-card {padding:14px 16px;}
+.setting {min-height:@ds_settingpx; padding:0 16px; border-bottom:1px solid @ds_bg;}
+.setting:last-child {border-bottom:none;}
+.setting-title {font-weight:bold;}
+.setting button, .setting dropdown > button, .setting entry, .setting spinbutton {min-height:26px;}
+.transfer {background:@ds_card; padding:0 14px; min-height:55px; border-bottom:1px solid @ds_bg;}
+.transfer-head {padding:8px 14px;}
+.transfer progressbar trough, .transfer progressbar progress {min-height:4px;}
+.swatch {min-width:34px; min-height:30px; padding:0; color:#171717;}
+.account-mark {background:alpha(@ds_accent,0.2); color:@ds_accent; padding:13px; border-radius:3px;}
+.menu-list button {padding:4px 12px 4px 8px; font-weight:normal;}
+.menu-list label {min-height:18px;}
+.menu-title {color:@ds_dim; padding:6px 10px 2px; font-size:0.9em;}
+
+.viewer {background:@ds_viewer;}
+.viewer .film {padding:6px 11px 7px;}
+.viewer .film button {padding:0; border-radius:0; background:@ds_tile; min-height:78px; min-width:78px;}
+.viewer .film button.current {outline:2px solid @ds_accent; outline-offset:-2px;}
+.viewer .step {background:alpha(black,0.35); color:white; border-radius:99px; min-width:34px; min-height:34px; margin:12px; padding:0;}
+.viewer .play {background:alpha(black,0.6); color:white; border-radius:99px; min-width:44px; min-height:44px; margin:16px; padding:0;}
+
+.status {background:@ds_head; border-top:1px solid @ds_line; padding:0 13px; min-height:27px; font-size:0.92em;}
+.status button {min-height:18px; min-width:18px; padding:1px 4px;}
+.status scale {padding:0; min-width:128px;}
+.dot {min-width:7px; min-height:7px; border-radius:4px; background:@ds_dim;}
+.dot.good {background:@ds_good;} .dot.bad {background:@ds_bad;} .dot.busy {background:@ds_accent;}
+.floating {box-shadow:0 0 18px alpha(black,0.6);}

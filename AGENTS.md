@@ -1,15 +1,37 @@
 # DragonStash
 
-`DragonStash-PLAN.md` is the project brief and progress log. Implementation is pending; Cargo and Meson are planned, with no configured build or test commands yet.
+Rust, GTK4 and Libadwaita archive for e621 favorites. Linux only.
 
-## Milestone workflow
+## Keep context small
 
-- For implementation work, start with the first unchecked milestone under **Milestones and acceptance checks**. Deliver a runnable slice using local fixtures without an e621 account.
-- Record the date, files changed, exact build and test commands, observed results, unresolved risks and next step under **Progress** in the plan. Check off a milestone only after verifying its acceptance checks.
+- Read `HANDOFF.md` first, then only the files your task touches. Open `DragonStash-PLAN.md` at **Milestones** and skip `docs/progress-archive.md`.
+- Use grep and line ranges for source. Open one design PNG at a time, only for the screen being changed.
+- Filter build and test output (`--message-format short`, `| tail`). Never print lockfiles or whole logs.
+- Start a fresh session per milestone or screen. Use subagents only for independent work that would otherwise fill this context, and ask for short answers.
 
-## Constraints to preserve
+## Commands
 
-- Target Linux and Flatpak first with Rust, GTK4, Libadwaita and Blueprint. Use the compact Figma frames linked in the plan. Earlier rounded mockups are obsolete.
-- Keep widgets on the GTK main thread and use bounded workers for I/O, decoding and indexing. For recycled tiles, accept previews only when library ID, file revision and binding generation still match and quality improves.
-- Keep media paths relative to the stash. Use `.dragonstash/stash.sqlite` for local stashes; keep the live database local even for network-mounted media. Browsing must survive account removal and offline use.
-- Mock provider calls first. Before live requests, verify current e621 rules under **Sync and file safety**. Keep account operations read-only. Infer unfavorites only after a complete successful scan and retain files by default.
+```sh
+export BLUEPRINT_COMPILER=/tmp/ds-blueprint/blueprint-compiler.py   # if not in PATH
+cargo fmt --check
+cargo clippy --locked --all-targets --message-format short -- -D warnings
+cargo test --locked --quiet [name]
+# Opens a real window, needs a desktop. Writes PNGs to the given folder.
+DRAGONSTASH_SCREENSHOTS=/tmp/ds-shots cargo test --locked explorer_smoke -- --ignored
+```
+
+## Code map
+
+- `library.rs` storage and import. Children: `sync.rs` (favorites, queue, transfers), `provider.rs` (HTTP), `accounts.rs` (schedule, keyring), `organize.rs` (tags, notes, collections, backup, moves).
+- `engine.rs` background sync runs and `engine::with` for short database work. No GTK objects.
+- `main.rs` window and loading, `sidebar.rs`, `inspector.rs`, `grid.rs`, `viewer.rs`, `syncing.rs` (Downloads, Sync & accounts), `preferences.rs` (settings, theme, page), `widgets.rs` (icons, shared controls).
+- `scheduler.rs`, `cache.rs`, `media.rs` preview pipeline. Add schema changes as a new file in `migrations/`.
+
+## Rules
+
+- Work on the first unchecked milestone with local fixtures. Check it off only after verifying its acceptance checks, then add a short entry under **Progress**.
+- Match `design/reference/Compact/`. Other mockups are obsolete.
+- Widgets stay on the GTK main thread. Accept previews only if library ID, revision and binding generation match and quality improves.
+- Media paths are relative. The live database stays local even for network media. Browsing works offline and after account removal.
+- Provider access is read-only and mocked in tests. Verify current e621 rules before live requests. Infer removals only after a complete full scan and keep files.
+- API keys live only in Secret Service. Tests must not touch the user's keyring or settings.

@@ -1,22 +1,28 @@
 mod cache;
+mod engine;
 mod grid;
+mod inspector;
 mod library;
 mod media;
 mod preferences;
 mod scheduler;
 mod search;
-mod transfers;
+mod sidebar;
+mod syncing;
 mod viewer;
+mod widgets;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use library::Item;
 use scheduler::{Pool, Response};
+use sidebar::{Page, View};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
     time::Duration,
 };
+use widgets::*;
 
 #[derive(Clone)]
 struct Explorer(Rc<State>);
@@ -26,16 +32,44 @@ impl std::ops::Deref for Explorer {
         &self.0
     }
 }
+/// Facts about the open stash, cached for the sidebar and status bar.
+#[derive(Default)]
+struct Groups {
+    collections: Vec<library::organize::Named>,
+    searches: Vec<library::organize::Named>,
+    accounts: Vec<library::accounts::Account>,
+    history: Vec<library::sync::Run>,
+    waiting: i64,
+    free: u64,
+}
 struct State {
     ui: gtk::Builder,
     root: RefCell<Option<PathBuf>>,
     pages: gio::ListStore,
-    selection: gtk::SingleSelection,
-    filtered: gtk::FilterListModel,
+    /// Every loaded item, then filtered and sorted for display.
+    model: gtk::FlattenListModel,
+    filter: gtk::CustomFilter,
+    filtered: gtk::SortListModel,
+    selection: gtk::MultiSelection,
     search: search::Search,
     settings: RefCell<preferences::Settings>,
+    saves: Cell<u32>,
+    css: gtk::CssProvider,
     pool: Pool,
     tiles: grid::Tiles,
+    inspector: inspector::Inspector,
+    nav: RefCell<sidebar::Nav>,
+    groups: RefCell<Groups>,
+    page: Cell<Page>,
+    sync: syncing::Sync,
+    sync_tab: Cell<usize>,
+    seed: Cell<u32>,
+    viewer: RefCell<Option<Rc<viewer::Viewer>>>,
+    viewer_text: RefCell<String>,
+    working: Cell<bool>,
+    notice: RefCell<Option<String>>,
+    notices: Cell<u32>,
+    narrow: Cell<bool>,
 }
 fn item(o: &glib::Object) -> Item {
     o.downcast_ref::<glib::BoxedAnyObject>()
@@ -43,11 +77,29 @@ fn item(o: &glib::Object) -> Item {
         .borrow::<Item>()
         .clone()
 }
+fn item_id(o: &glib::Object) -> i64 {
+    o.downcast_ref::<glib::BoxedAnyObject>()
+        .unwrap()
+        .borrow::<Item>()
+        .id
+}
 enum Event {
     Start,
     Page(Vec<Item>),
-    Index(search::Index),
+    Index(search::Index, Groups),
     Done(Option<String>),
+}
+
+async fn groups(db: &library::Library, root: &std::path::Path) -> anyhow::Result<Groups> {
+    let counts = db.counts().await?;
+    Ok(Groups {
+        collections: db.collections().await?,
+        searches: db.searches().await?,
+        accounts: db.accounts().await?,
+        history: db.history(50).await?,
+        waiting: counts.iter().filter(|c| c.0 != "done").map(|c| c.1).sum(),
+        free: rustix::fs::statvfs(root).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize)),
+    })
 }
 
 impl Explorer {
@@ -55,15 +107,61 @@ impl Explorer {
         self.ui.object(id).unwrap_or_else(|| panic!("Missing {id}"))
     }
     fn busy(&self, busy: bool) {
-        self.get::<gtk::Button>("open").set_sensitive(!busy);
-        for id in ["refresh", "import", "downloads"] {
-            self.get::<gtk::Button>(id)
-                .set_sensitive(!busy && self.root.borrow().is_some());
+        self.working.set(busy);
+        self.get::<gtk::Button>("refresh")
+            .set_sensitive(!busy && self.root.borrow().is_some());
+    }
+    /// Operations that rewrite the index need it to themselves.
+    fn exclusive(&self) -> bool {
+        let free = !self.working.get() && !self.sync.running.get();
+        if !free {
+            self.notice("Wait for the current task to finish, then try again");
+        }
+        free
+    }
+    fn at(&self, position: u32) -> Option<Item> {
+        self.filtered.item(position).as_ref().map(item)
+    }
+    /// First selected position.
+    fn current(&self) -> Option<u32> {
+        let set = self.selection.selection();
+        (!set.is_empty()).then(|| set.minimum())
+    }
+    fn chosen(&self) -> Vec<glib::Object> {
+        let set = self.selection.selection();
+        (0..set.size())
+            .filter_map(|i| self.filtered.item(set.nth(i as u32)))
+            .collect()
+    }
+    fn all(&self) -> impl Iterator<Item = glib::Object> + '_ {
+        (0..self.model.n_items()).filter_map(|i| self.model.item(i))
+    }
+    fn position(&self, id: i64) -> Option<u32> {
+        (0..self.filtered.n_items()).find(|&i| {
+            self.filtered
+                .item(i)
+                .as_ref()
+                .is_some_and(|o| item_id(o) == id)
+        })
+    }
+    /// A context click keeps a larger selection that already includes the tile.
+    fn select_for_menu(&self, id: i64) {
+        if let Some(at) = self.position(id)
+            && !self.selection.is_selected(at)
+        {
+            self.selection.select_item(at, true);
         }
     }
+    fn select_first(&self) {
+        if self.current().is_none() && self.filtered.n_items() > 0 {
+            self.selection.select_item(0, true);
+        }
+    }
+
     fn load(&self, root: PathBuf, files: Vec<PathBuf>) {
+        let again = self.root.borrow().as_ref() == Some(&root);
         self.busy(true);
-        self.get::<gtk::Label>("status").set_label("Reading stash…");
+        self.say("Reading stash…");
         let (tx, rx) = async_channel::bounded(3);
         let path = root.clone();
         std::thread::spawn(move || {
@@ -78,39 +176,43 @@ impl Explorer {
                 } else {
                     runtime.block_on(db.import(files))
                 };
-                let mut all = Vec::new();
+                let mut index = search::Index::default();
                 let mut after = 0;
+                tx.send_blocking(Event::Start)?;
                 loop {
                     let page = runtime.block_on(db.page(after, 256))?;
-                    if after == 0 {
-                        tx.send_blocking(Event::Start)?;
-                    }
                     let Some(last) = page.last() else { break };
                     after = last.id;
-                    all.extend_from_slice(&page);
+                    index.add(&page);
                     tx.send_blocking(Event::Page(page))?;
                 }
-                tx.send_blocking(Event::Index(search::index(&all)))?;
+                let facts = runtime.block_on(groups(&db, &path))?;
+                tx.send_blocking(Event::Index(index, facts))?;
                 result
             };
             let _ = tx.send_blocking(Event::Done(run().err().map(|e| format!("{e:#}"))));
         });
         let s = self.clone();
         glib::spawn_future_local(async move {
-            let (mut n, mut missing) = (0, 0);
-            let status = s.get::<gtk::Label>("status");
+            // Keep the current rows in place until a refresh is complete.
+            let mut fresh = vec![];
+            let mut opened = false;
             while let Ok(event) = rx.recv().await {
                 match event {
                     Event::Start => {
-                        s.pages.remove_all();
-                        s.root.replace(Some(root.clone()));
-                        s.get::<gtk::SearchEntry>("search").set_text("");
-                        s.get::<gtk::ToggleButton>("all").set_active(true);
-                        s.filter();
+                        opened = true;
+                        if !again {
+                            s.save_note();
+                            s.close_viewer();
+                            s.pages.remove_all();
+                            s.root.replace(Some(root.clone()));
+                            s.groups.replace(Groups::default());
+                            s.get::<gtk::SearchEntry>("search").set_text("");
+                            s.go(Page::Library(View::All));
+                            s.filter();
+                        }
                     }
                     Event::Page(rows) => {
-                        n += rows.len();
-                        missing += rows.iter().filter(|r| r.missing).count();
                         let page = gio::ListStore::new::<glib::BoxedAnyObject>();
                         page.extend_from_slice(
                             &rows
@@ -118,147 +220,481 @@ impl Explorer {
                                 .map(glib::BoxedAnyObject::new)
                                 .collect::<Vec<_>>(),
                         );
-                        s.pages.append(&page);
-                        status.set_label(&format!("Reading stash…  {n} files"));
+                        if again {
+                            fresh.push(page);
+                        } else {
+                            s.pages.append(&page);
+                            s.say(&format!("Reading stash…   {}", s.model.n_items()));
+                        }
                         glib::timeout_future(Duration::from_millis(1)).await;
                     }
-                    Event::Index(index) => {
+                    Event::Index(index, groups) => {
                         s.search.set_index(index);
-                        s.get::<gtk::ToggleButton>("all")
-                            .set_label(&format!("All files    {n}"));
-                        s.get::<gtk::ToggleButton>("missing")
-                            .set_label(&format!("Missing    {missing}"));
-                        s.search
-                            .inspect(s.selection.selected_item().as_ref().map(item).as_ref());
+                        s.groups.replace(groups);
+                        if again {
+                            s.replace_rows(&fresh);
+                        }
+                        s.build_nav();
+                        s.select_first();
+                        s.visibility();
+                        s.inspect();
+                        if !again && s.filtered.n_items() > 0 {
+                            // Rows arrive oldest first and are shown newest first.
+                            s.get::<gtk::GridView>("grid").scroll_to(
+                                0,
+                                gtk::ListScrollFlags::NONE,
+                                None,
+                            );
+                        }
                     }
                     Event::Done(err) => {
-                        status.set_label(
-                            &err.unwrap_or_else(|| format!("{n} files    ·    {}", root.display())),
-                        );
-                        status.set_tooltip_text(Some(&status.text()));
+                        s.say("");
+                        if let Some(e) = err {
+                            s.notice(&e);
+                        }
                         break;
                     }
                 }
             }
             s.busy(false);
+            if opened && !again {
+                s.configure(|c| c.last_stash = std::path::absolute(&root).ok());
+                s.sync_if_due(true);
+            }
+            s.show_status();
             s.schedule();
         });
     }
+    fn replace_rows(&self, fresh: &[gio::ListStore]) {
+        self.save_note();
+        let ids: std::collections::HashSet<_> = self.chosen().iter().map(item_id).collect();
+        let adj = self.get::<gtk::ScrolledWindow>("gallery").vadjustment();
+        let top = adj.value();
+        self.pages.splice(0, self.pages.n_items(), fresh);
+        let keep = gtk::Bitset::new_empty();
+        for i in 0..self.filtered.n_items() {
+            if self
+                .filtered
+                .item(i)
+                .as_ref()
+                .is_some_and(|o| ids.contains(&item_id(o)))
+            {
+                keep.add(i);
+            }
+        }
+        let mask = gtk::Bitset::new_range(0, self.filtered.n_items());
+        self.selection.set_selection(&keep, &mask);
+        glib::idle_add_local_once(move || adj.set_value(top));
+    }
+    fn refresh(&self) {
+        if self.working.get() {
+            return;
+        }
+        if let Some(root) = self.root.borrow().clone() {
+            self.load(root, vec![]);
+        }
+    }
+
     fn filter(&self) {
         self.reset_generation();
         let matches = search::predicate(&self.get::<gtk::SearchEntry>("search").text());
-        let missing = self.get::<gtk::ToggleButton>("missing").is_active();
-        self.filtered
-            .set_filter(Some(&gtk::CustomFilter::new(move |obj| {
-                let row = obj
-                    .downcast_ref::<glib::BoxedAnyObject>()
-                    .unwrap()
-                    .borrow::<Item>();
-                (!missing || row.missing) && matches(&row)
-            })));
+        let view = match self.page.get() {
+            Page::Library(v) => v,
+            _ => View::All,
+        };
+        let now = library::organize::now();
+        self.filter.set_filter_func(move |obj| {
+            let row = obj
+                .downcast_ref::<glib::BoxedAnyObject>()
+                .unwrap()
+                .borrow::<Item>();
+            view.accepts(&row, now) && matches(&row)
+        });
+        self.select_first();
         self.visibility();
         self.schedule();
     }
+    /// Re-evaluate rows after a personal edit, keeping the scroll position.
+    fn refilter(&self) {
+        self.filter.changed(gtk::FilterChange::Different);
+        self.select_first();
+        self.visibility();
+    }
+    fn resort(&self) {
+        let random = self.page.get() == Page::Library(View::Random);
+        let (sort, seed) = (self.settings.borrow().sort, self.seed.get() as u64);
+        let mix = move |id: i64| {
+            (id as u64 ^ seed)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(29)
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        };
+        self.filtered
+            .set_sorter(Some(&gtk::CustomSorter::new(move |a, b| {
+                let a = a.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+                let b = b.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+                let (a, b) = (a.borrow::<Item>(), b.borrow::<Item>());
+                if random {
+                    return mix(a.id).cmp(&mix(b.id)).into();
+                }
+                match sort {
+                    0 => b.id.cmp(&a.id),
+                    1 => a.id.cmp(&b.id),
+                    2 => a.path.cmp(&b.path),
+                    3 => b.size.cmp(&a.size).then(a.id.cmp(&b.id)),
+                    _ => a.size.cmp(&b.size).then(a.id.cmp(&b.id)),
+                }
+                .into()
+            })));
+        self.schedule();
+    }
     fn visibility(&self) {
+        let n = self.filtered.n_items();
+        self.get::<gtk::Label>("item_count")
+            .set_label(&format!("{} items", thousands(n)));
         let stack = self.get::<gtk::Stack>("stack");
-        if self.filtered.n_items() > 0 {
+        if n > 0 {
             stack.set_visible_child(&self.get::<gtk::ScrolledWindow>("gallery"));
+            return;
+        }
+        let (text, action) = if self.root.borrow().is_none() {
+            (
+                "Choose a folder for your stash.\nEverything in it stays yours and works offline.",
+                "Open stash…",
+            )
+        } else if self.model.n_items() == 0 {
+            (
+                "This stash is empty. Import files or sync an account.",
+                "Import files…",
+            )
         } else {
-            let empty = self.get::<gtk::Label>("empty");
-            if self.root.borrow().is_some() {
-                empty.set_label(if self.pages.n_items() == 0 {
-                    "Import images to start your library"
-                } else {
-                    "No matching files"
-                });
+            ("No matching files", "")
+        };
+        self.get::<gtk::Label>("empty_label").set_label(text);
+        let b = self.get::<gtk::Button>("empty_action");
+        b.set_label(action);
+        b.set_visible(!action.is_empty());
+        stack.set_visible_child(&self.get::<gtk::Box>("empty"));
+    }
+
+    fn say(&self, text: &str) {
+        self.viewer_text.replace(text.into());
+        self.show_status();
+    }
+    /// A message that stays long enough to read.
+    fn notice(&self, text: &str) {
+        self.notice.replace(Some(text.into()));
+        let serial = self.notices.get() + 1;
+        self.notices.set(serial);
+        let s = self.clone();
+        glib::timeout_add_local_once(Duration::from_secs(8), move || {
+            if s.notices.get() == serial {
+                s.notice.take();
+                s.show_status();
             }
-            stack.set_visible_child(&empty);
+        });
+        self.show_status();
+    }
+    fn show_status(&self) {
+        let groups = self.groups.borrow();
+        let running = self.sync.running.get();
+        let last = groups.history.first();
+        let failed = self.sync.failed.borrow().is_some()
+            || last.is_some_and(|r| syncing::outcome(r).1 == "bad");
+        let (class, text) = if running {
+            ("busy", "Syncing".to_owned())
+        } else if groups.accounts.is_empty() {
+            ("", "Local library".into())
+        } else if failed {
+            ("bad", "Sync needs attention".into())
+        } else if last.is_none() {
+            ("", "Not synced yet".into())
+        } else {
+            ("good", "Favorites synced".into())
+        };
+        let connection = self.get::<gtk::Box>("connection");
+        clear(&connection);
+        let dot = gtk::Box::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["dot", class])
+            .build();
+        connection.append(&dot);
+        connection.append(&label(&text, &[]));
+        self.get::<gtk::Label>("last_sync")
+            .set_label(&last.map_or(String::new(), |r| {
+                format!("Last sync   {}", syncing::when(r))
+            }));
+
+        let library = matches!(self.page.get(), Page::Library(_));
+        let text = if let Some(n) = self.notice.borrow().as_ref() {
+            n.clone()
+        } else if running {
+            self.sync.stage.borrow().clone()
+        } else if let Some(v) = self.viewer.borrow().as_ref() {
+            format!(
+                "{} of {}   ·   {}",
+                thousands(v.index.get() + 1),
+                thousands(v.len()),
+                self.viewer_text.borrow()
+            )
+        } else if !self.viewer_text.borrow().is_empty() {
+            self.viewer_text.borrow().clone()
+        } else if self.page.get() == Page::Preferences {
+            "Changes saved automatically".into()
+        } else if self.page.get() == Page::Sync {
+            groups
+                .accounts
+                .iter()
+                .filter_map(|a| a.next())
+                .min()
+                .and_then(|t| glib::DateTime::from_unix_local(t.max(library::organize::now())).ok())
+                .and_then(|t| t.format("Next scheduled sync %a %e %b at %H:%M").ok())
+                .map_or("No scheduled sync".into(), |t| t.to_string())
+        } else if library && self.root.borrow().is_some() {
+            let n = self.selection.selection().size();
+            let total: u64 = if n > 2000 {
+                0
+            } else {
+                self.chosen()
+                    .iter()
+                    .map(|o| {
+                        o.downcast_ref::<glib::BoxedAnyObject>()
+                            .unwrap()
+                            .borrow::<Item>()
+                            .size
+                    })
+                    .sum()
+            };
+            if total > 0 {
+                format!("{} selected   ·   {}", thousands(n), bytes(total))
+            } else {
+                format!("{} selected", thousands(n))
+            }
+        } else if self.root.borrow().is_none() {
+            "No stash open".into()
+        } else {
+            String::new()
+        };
+        let status = self.get::<gtk::Label>("status");
+        status.set_label(&text.replace('\n', "  "));
+        status.set_tooltip_text(Some(&text));
+    }
+    fn show_storage(&self) {
+        let used: u64 = self
+            .all()
+            .map(|o| {
+                o.downcast_ref::<glib::BoxedAnyObject>()
+                    .unwrap()
+                    .borrow::<Item>()
+                    .size
+            })
+            .sum();
+        let free = self.groups.borrow().free;
+        self.get::<gtk::ProgressBar>("storage")
+            .set_fraction(used as f64 / (used + free).max(1) as f64);
+        let l = self.get::<gtk::Label>("storage_label");
+        l.set_label(&format!("{} used", bytes(used)));
+        l.set_tooltip_text(Some(&format!("{} free", bytes(free))));
+    }
+
+    /// Show only the controls that apply to the open page.
+    fn chrome(&self) {
+        let window = self.get::<adw::ApplicationWindow>("window");
+        let full = window.is_fullscreen();
+        let viewing = self.viewer.borrow().is_some();
+        let library = matches!(self.page.get(), Page::Library(_));
+        let show = |id: &str, on: bool| self.get::<gtk::Widget>(id).set_visible(on);
+        show("header", !(full && viewing));
+        show("status_bar", !(full && viewing));
+        show("back", viewing);
+        show("viewer_tools", viewing);
+        show("refresh", library && !viewing);
+        show("nav_toggle", !viewing);
+        show("details_toggle", library);
+        show(
+            "size_box",
+            library && !viewing && !self.settings.borrow().list,
+        );
+        show(
+            "nav",
+            !viewing && self.get::<gtk::ToggleButton>("nav_toggle").is_active(),
+        );
+        show(
+            "inspector",
+            library
+                && !(full && viewing)
+                && self.get::<gtk::ToggleButton>("details_toggle").is_active(),
+        );
+        self.get::<gtk::Stack>("title_stack")
+            .set_visible_child_name(if library && !viewing {
+                "search"
+            } else {
+                "title"
+            });
+        if let Some(v) = self.viewer.borrow().as_ref() {
+            v.fullscreen(full);
         }
     }
-    fn connect(&self) {
-        self.install_grid();
-        let s = self.clone();
-        self.get::<gtk::Button>("downloads")
-            .connect_clicked(move |_| transfers::show(s.clone()));
-        let s = self.clone();
-        self.filtered
-            .connect_items_changed(move |_, _, _, _| s.visibility());
-        let s = self.clone();
-        self.selection
-            .connect_selected_item_notify(move |_| s.inspect());
-        let s = self.clone();
-        self.get::<gtk::Button>("settings")
-            .connect_clicked(move |_| {
-                let a = s.clone();
-                let b = s.clone();
-                preferences::show(
-                    &s.get("window"),
-                    s.settings.borrow().clone(),
-                    s.pool.usage(),
-                    move |settings| {
-                        a.pool.configure(&settings);
-                        a.settings.replace(settings);
-                        a.stop_hover();
-                        a.schedule();
-                    },
-                    move |rebuild| b.pool.clear(rebuild),
-                );
-            });
-        let s = self.clone();
-        self.get::<adw::ApplicationWindow>("window")
-            .connect_close_request(move |_| {
-                s.stop_hover();
-                s.pool.stop();
-                glib::Propagation::Proceed
-            });
+    /// Sidebars float above the content in small windows.
+    fn set_narrow(&self, narrow: bool) {
+        if self.narrow.replace(narrow) == narrow {
+            return;
+        }
+        let over = self.get::<gtk::Overlay>("floating");
+        for (id, paned, toggle) in [
+            ("nav", "outer", "nav_toggle"),
+            ("inspector", "library", "details_toggle"),
+        ] {
+            let panel = self.get::<gtk::Box>(id);
+            let paned = self.get::<gtk::Paned>(paned);
+            let start = id == "nav";
+            if narrow {
+                if start {
+                    paned.set_start_child(gtk::Widget::NONE);
+                } else {
+                    paned.set_end_child(gtk::Widget::NONE);
+                }
+                panel.set_halign(if start {
+                    gtk::Align::Start
+                } else {
+                    gtk::Align::End
+                });
+                panel.set_width_request(if start { 220 } else { 280 });
+                panel.add_css_class("floating");
+                over.add_overlay(&panel);
+            } else {
+                over.remove_overlay(&panel);
+                panel.remove_css_class("floating");
+                panel.set_halign(gtk::Align::Fill);
+                panel.set_width_request(if start { 180 } else { 250 });
+                if start {
+                    paned.set_start_child(Some(&panel));
+                    paned.set_position(200);
+                } else {
+                    paned.set_end_child(Some(&panel));
+                    paned.set_position((paned.width() - 281).max(200));
+                }
+            }
+            self.get::<gtk::ToggleButton>(toggle).set_active(!narrow);
+        }
+        self.get::<gtk::SearchEntry>("search")
+            .set_width_request(if narrow { 120 } else { 440 });
+        self.chrome();
+    }
+
+    fn open_viewer(&self, at: u32) {
+        self.stop_hover();
+        self.save_note();
+        self.selection.select_item(at, true);
+        let root = self.root.borrow().clone().unwrap_or_default();
+        let items = (0..self.filtered.n_items())
+            .filter_map(|i| self.filtered.item(i))
+            .map(|o| {
+                let row = o.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+                let row = row.borrow::<Item>();
+                viewer::Entry {
+                    id: row.id,
+                    revision: row.revision,
+                    path: root.join(&row.path),
+                }
+            })
+            .collect();
+        self.pool.submit(vec![]);
+        let seed = self.inspector.picture.paintable();
+        let (a, b) = (self.clone(), self.clone());
+        let v = viewer::show(
+            items,
+            at as usize,
+            seed,
+            self.settings.borrow().clone(),
+            move |i, id| {
+                // Positions can shift if a sync finishes while viewing.
+                let here = a.at(i as u32).is_some_and(|r| r.id == id);
+                if let Some(at) = if here { Some(i as u32) } else { a.position(id) } {
+                    a.selection.select_item(at, true);
+                    if let Some(row) = a.at(at) {
+                        a.get::<gtk::Label>("page_title")
+                            .set_label(&row.path.file_name().unwrap_or_default().to_string_lossy());
+                    }
+                }
+            },
+            move |text| b.say(text),
+        );
+        let slot = self.get::<gtk::Box>("viewer_slot");
+        clear(&slot);
+        slot.append(&v.widget);
+        self.viewer.replace(Some(v));
+        self.get::<gtk::Stack>("center")
+            .set_visible_child_name("viewer");
+        self.inspect();
+        self.chrome();
+        self.show_status();
+    }
+    fn close_viewer(&self) {
+        let Some(v) = self.viewer.take() else { return };
+        v.stop();
         let window = self.get::<adw::ApplicationWindow>("window");
-        for (id, panel) in [("nav_toggle", "nav"), ("details_toggle", "inspector")] {
-            self.get::<gtk::ToggleButton>(id)
-                .bind_property("active", &self.get::<gtk::Box>(panel), "visible")
-                .sync_create()
-                .build();
+        if window.is_fullscreen() {
+            window.unfullscreen();
+        }
+        self.get::<gtk::Stack>("center")
+            .set_visible_child_name("gallery");
+        clear(&self.get("viewer_slot"));
+        self.viewer_text.take();
+        self.inspect();
+        self.chrome();
+        self.show_status();
+        if let Some(at) = self.current() {
+            let grid = self.get::<gtk::GridView>("grid");
+            grid.scroll_to(at, gtk::ListScrollFlags::FOCUS, None);
+            grid.grab_focus();
+        }
+        self.schedule();
+    }
+
+    fn choose_stash(&self) {
+        if !self.exclusive() {
+            return;
         }
         let s = self.clone();
-        self.get::<gtk::SearchEntry>("search")
-            .connect_search_changed(move |_| s.filter());
-        let s = self.clone();
-        self.get::<gtk::ToggleButton>("missing")
-            .connect_toggled(move |_| s.filter());
-        let s = self.clone();
-        self.get::<gtk::Button>("refresh")
-            .connect_clicked(move |_| {
-                if let Some(root) = s.root.borrow().clone() {
-                    s.load(root, vec![]);
-                }
-            });
-        let s = self.clone();
-        let parent = window.clone();
-        self.get::<gtk::Button>("open").connect_clicked(move |_| {
-            let s = s.clone();
-            gtk::FileDialog::builder()
-                .title("Choose or create a stash folder")
-                .build()
-                .select_folder(Some(&parent), gio::Cancellable::NONE, move |res| {
+        gtk::FileDialog::builder()
+            .title("Choose or create a stash folder")
+            .build()
+            .select_folder(
+                Some(&self.get::<adw::ApplicationWindow>("window")),
+                gio::Cancellable::NONE,
+                move |res| {
                     if let Some(root) = res.ok().and_then(|f| f.path()) {
                         s.load(root, vec![]);
                     }
-                });
-        });
+                },
+            );
+    }
+    fn import(&self) {
+        let Some(root) = self.root.borrow().clone() else {
+            return self.choose_stash();
+        };
+        if !self.exclusive() {
+            return;
+        }
+        let images = gtk::FileFilter::new();
+        images.add_pixbuf_formats();
+        images.add_mime_type("image/webp");
+        images.add_mime_type("image/avif");
+        images.add_mime_type("video/*");
+        images.set_name(Some("Images and videos"));
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&images);
         let s = self.clone();
-        self.get::<gtk::Button>("import").connect_clicked(move |_| {
-            let s = s.clone();
-            let images = gtk::FileFilter::new();
-            images.add_pixbuf_formats();
-            images.add_mime_type("video/*");
-            images.set_name(Some("Images and videos"));
-            let filters = gio::ListStore::new::<gtk::FileFilter>();
-            filters.append(&images);
-            gtk::FileDialog::builder()
-                .title("Import images")
-                .filters(&filters)
-                .build()
-                .open_multiple(Some(&window), gio::Cancellable::NONE, move |res| {
-                    if let (Ok(files), Some(root)) = (res, s.root.borrow().clone()) {
+        gtk::FileDialog::builder()
+            .title("Import files")
+            .filters(&filters)
+            .build()
+            .open_multiple(
+                Some(&self.get::<adw::ApplicationWindow>("window")),
+                gio::Cancellable::NONE,
+                move |res| {
+                    if let Ok(files) = res {
                         s.load(
                             root,
                             files
@@ -267,10 +703,356 @@ impl Explorer {
                                 .collect(),
                         );
                     }
-                });
+                },
+            );
+    }
+    fn main_menu(&self) -> Vec<Choice> {
+        let act = |f: fn(&Explorer)| -> Box<dyn Fn()> {
+            let s = self.clone();
+            Box::new(move || f(&s))
+        };
+        vec![
+            ("folder", "Open stash…".into(), act(Explorer::choose_stash)),
+            ("plus", "Import files…".into(), act(Explorer::import)),
+            (
+                "bookmark",
+                "Save current search…".into(),
+                act(Explorer::new_search),
+            ),
+            ("fullscreen", "Fullscreen".into(), act(Explorer::fullscreen)),
+            (
+                "settings",
+                "Shortcuts".into(),
+                act(|s| {
+                    s.go(Page::Preferences);
+                    s.show_preferences(5);
+                }),
+            ),
+        ]
+    }
+    fn fullscreen(&self) {
+        let w = self.get::<adw::ApplicationWindow>("window");
+        if w.is_fullscreen() {
+            w.unfullscreen();
+        } else {
+            w.fullscreen();
+        }
+    }
+    /// Returns true when the key was used.
+    fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> bool {
+        let window = self.get::<adw::ApplicationWindow>("window");
+        let typing = gtk::prelude::GtkWindowExt::focus(&window)
+            .is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::TextView>());
+        let control = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let viewing = self.viewer.borrow().clone();
+        match key {
+            gdk::Key::f if control => {
+                if !matches!(self.page.get(), Page::Library(_)) || viewing.is_some() {
+                    self.go(Page::Library(View::All));
+                }
+                self.get::<gtk::SearchEntry>("search").grab_focus();
+            }
+            gdk::Key::o if control => self.choose_stash(),
+            gdk::Key::i if control => self.import(),
+            gdk::Key::comma if control => self.go(Page::Preferences),
+            gdk::Key::F5 => self.refresh(),
+            gdk::Key::F9 | gdk::Key::F10 => {
+                let id = if key == gdk::Key::F9 {
+                    "nav_toggle"
+                } else {
+                    "details_toggle"
+                };
+                let b = self.get::<gtk::ToggleButton>(id);
+                b.set_active(!b.is_active());
+            }
+            gdk::Key::F11 => self.fullscreen(),
+            _ => {
+                let Some(v) = viewing.filter(|_| !typing && !control) else {
+                    return false;
+                };
+                match key {
+                    gdk::Key::Escape if window.is_fullscreen() => window.unfullscreen(),
+                    gdk::Key::Escape => self.close_viewer(),
+                    gdk::Key::f => self.fullscreen(),
+                    gdk::Key::Left => v.step(-1),
+                    gdk::Key::Right => v.step(1),
+                    gdk::Key::space => v.toggle(),
+                    gdk::Key::_0 => v.zoom(0.),
+                    gdk::Key::_1 => v.zoom(1.),
+                    gdk::Key::plus | gdk::Key::equal => v.zoom(1.25),
+                    gdk::Key::minus => v.zoom(0.8),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    fn build_chrome(&self) {
+        let brand = self.get::<gtk::Box>("brand");
+        let logo = icon("logo");
+        logo.set_pixel_size(20);
+        logo.add_css_class("logo");
+        brand.append(&logo);
+        brand.append(&label("DragonStash", &["brand-name"]));
+        for (id, name, tip) in [
+            ("nav_toggle", "sidebar", "Library sidebar (F9)"),
+            ("refresh", "sync", "Refresh library (F5)"),
+            ("filter_help", "filter", "Search filters"),
+            ("details_toggle", "inspector", "Inspector (F10)"),
+            ("menu", "menu", "Main menu"),
+        ] {
+            set_icon(&self.get::<gtk::Widget>(id), name, tip);
+        }
+        let back = self.get::<gtk::Button>("back");
+        let r = hbox(10);
+        r.append(&icon("back"));
+        r.append(&label("Back to grid", &[]));
+        back.set_child(Some(&r));
+        let s = self.clone();
+        back.connect_clicked(move |_| s.close_viewer());
+        let tools = self.get::<gtk::Box>("viewer_tools");
+        let zoom = |name: &str, tip: &str, factor: f64| {
+            let b = icon_button(name, tip);
+            let s = self.clone();
+            b.connect_clicked(move |_| {
+                let v = s.viewer.borrow().clone();
+                if let Some(v) = v {
+                    v.zoom(factor);
+                }
+            });
+            b
+        };
+        tools.append(&zoom("zoom-out", "Zoom out (−)", 0.8));
+        for (text, tip, factor) in [
+            ("Fit", "Fit to window (0)", 0.),
+            ("1:1", "Actual size (1)", 1.),
+        ] {
+            let b = zoom("minus", tip, factor);
+            b.set_label(text);
+            tools.append(&b);
+        }
+        tools.append(&zoom("zoom-in", "Zoom in (+)", 1.25));
+        let full = icon_button("fullscreen", "Fullscreen (F11)");
+        let s = self.clone();
+        full.connect_clicked(move |_| s.fullscreen());
+        tools.append(&full);
+
+        let toolbar = self.get::<gtk::Box>("toolbar");
+        let cfg = self.settings.borrow().clone();
+        toolbar.append(&icon("sort"));
+        let s = self.clone();
+        let sort = choice(
+            &[
+                "Newest first",
+                "Oldest first",
+                "Name",
+                "Largest first",
+                "Smallest first",
+            ],
+            cfg.sort,
+            move |v| s.configure(|c| c.sort = v),
+        );
+        sort.set_width_request(130);
+        sort.set_tooltip_text(Some("Sort order"));
+        sort.set_valign(gtk::Align::Center);
+        toolbar.append(&sort);
+        let grid = gtk::ToggleButton::new();
+        let list = gtk::ToggleButton::new();
+        list.set_group(Some(&grid));
+        for (b, name, tip) in [(&grid, "grid", "Grid"), (&list, "list", "List")] {
+            b.add_css_class("flat");
+            b.set_valign(gtk::Align::Center);
+            set_icon(b, name, tip);
+            toolbar.append(b);
+        }
+        if cfg.list { &list } else { &grid }.set_active(true);
+        let s = self.clone();
+        list.connect_toggled(move |b| {
+            s.configure(|c| c.list = b.is_active());
+            s.chrome();
         });
+
+        let sizes = self.get::<gtk::Box>("size_box");
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 96., 360., 4.);
+        scale.set_value(cfg.tile as f64);
+        scale.set_width_request(128);
+        scale.update_property(&[gtk::accessible::Property::Label("Thumbnail size")]);
+        let text = label(&format!("{} px", cfg.tile), &["subtle"]);
+        text.set_width_chars(6);
+        let (s, l) = (self.clone(), text.clone());
+        scale.connect_value_changed(move |v| {
+            l.set_label(&format!("{} px", v.value() as i32));
+            s.configure(|c| c.tile = v.value() as i32);
+        });
+        for (name, step) in [("minus", -12.), ("plus", 12.)] {
+            let b = icon_button(name, if step < 0. { "Smaller" } else { "Larger" });
+            let v = scale.clone();
+            b.connect_clicked(move |_| v.set_value(v.value() + step));
+            sizes.append(&b);
+            if step < 0. {
+                sizes.append(&scale);
+            }
+        }
+        sizes.append(&text);
+    }
+    fn connect(&self) {
+        self.install_grid();
+        self.install_inspector();
+        self.build_nav();
+        let s = self.clone();
+        self.selection.connect_selection_changed(move |_, _, _| {
+            s.inspect();
+            s.show_status();
+        });
+        let s = self.clone();
+        self.filtered
+            .connect_items_changed(move |_, _, _, _| s.visibility());
+        for id in ["nav_toggle", "details_toggle"] {
+            let s = self.clone();
+            self.get::<gtk::ToggleButton>(id)
+                .connect_toggled(move |_| s.chrome());
+        }
+        let s = self.clone();
+        self.get::<gtk::SearchEntry>("search")
+            .connect_search_changed(move |_| s.filter());
+        let s = self.clone();
+        self.get::<gtk::Button>("filter_help")
+            .connect_clicked(move |b| {
+                let entry = s.get::<gtk::SearchEntry>("search");
+                let add = |text: &'static str, what: &str| -> Choice {
+                    let entry = entry.clone();
+                    (
+                        "filter",
+                        format!("{text}   {what}"),
+                        Box::new(move || {
+                            let old = entry.text();
+                            entry.set_text(format!("{} {text}", old.trim()).trim());
+                            entry.grab_focus();
+                            entry.set_position(-1);
+                        }),
+                    )
+                };
+                popup(
+                    b,
+                    vec![
+                        (
+                            "",
+                            "Combine with spaces, use - to exclude".into(),
+                            Box::new(|| {}),
+                        ),
+                        add("tag:", "exact tag"),
+                        add("file:", "part of a file name"),
+                        add("id:", "post ID"),
+                        add("type:image", ""),
+                        add("type:gif", ""),
+                        add("type:video", ""),
+                        add("rating:s", "safe, q or e"),
+                    ],
+                );
+            });
+        let s = self.clone();
+        self.get::<gtk::Button>("refresh")
+            .connect_clicked(move |_| s.refresh());
+        let s = self.clone();
+        self.get::<gtk::Button>("menu").connect_clicked(move |b| {
+            popup(b, s.main_menu());
+        });
+        let s = self.clone();
+        self.get::<gtk::Button>("empty_action")
+            .connect_clicked(move |_| s.import());
+        let window = self.get::<adw::ApplicationWindow>("window");
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let s = self.clone();
+        keys.connect_key_pressed(move |_, key, _, mods| s.key(key, mods).into());
+        window.add_controller(keys);
+        let s = self.clone();
+        window.connect_fullscreened_notify(move |_| s.chrome());
+        let s = self.clone();
+        window.connect_is_active_notify(move |w| {
+            if s.settings.borrow().hide_unfocused && !w.is_active() {
+                w.add_css_class("hide-media");
+            } else {
+                w.remove_css_class("hide-media");
+            }
+        });
+        let point = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            860.,
+            adw::LengthUnit::Px,
+        ));
+        let s = self.clone();
+        point.connect_apply(move |_| s.set_narrow(true));
+        let s = self.clone();
+        point.connect_unapply(move |_| s.set_narrow(false));
+        window.add_breakpoint(point);
+        let s = self.clone();
+        adw::StyleManager::default().connect_dark_notify(move |_| s.restyle());
+        let s = self.clone();
+        window.connect_close_request(move |_| {
+            s.stop_hover();
+            s.stop_sync();
+            s.close_viewer();
+            s.flush_settings();
+            s.pool.stop();
+            glib::Propagation::Proceed
+        });
+        let s = self.clone();
+        glib::timeout_add_local(Duration::from_secs(60), move || {
+            s.sync_if_due(false);
+            s.show_status();
+            glib::ControlFlow::Continue
+        });
+        self.chrome();
+        self.visibility();
+        self.show_status();
+    }
+    /// Four real thumbnails, or plain tiles while the stash is empty.
+    fn live_preview(&self) -> gtk::Box {
+        let body = vbox(10);
+        let grid = gtk::Grid::builder().halign(gtk::Align::Center).build();
+        let cfg = self.settings.borrow().clone();
+        grid.set_row_spacing(cfg.gap as u32);
+        grid.set_column_spacing(cfg.gap as u32);
+        let rows: Vec<_> = self
+            .all()
+            .map(|o| item(&o))
+            .filter(|r| !r.missing)
+            .take(4)
+            .collect();
+        for i in 0..4usize {
+            let p = gtk::Picture::builder()
+                .content_fit(gtk::ContentFit::Cover)
+                .can_shrink(true)
+                .build();
+            let frame = gtk::Overlay::builder()
+                .width_request(146)
+                .height_request(146)
+                .overflow(gtk::Overflow::Hidden)
+                .css_classes(["settings"])
+                .build();
+            frame.add_overlay(&p);
+            grid.attach(&frame, (i % 2) as i32, (i / 2) as i32, 1, 1);
+            if let Some(row) = rows.get(i) {
+                let path = self.full_path(row);
+                glib::spawn_future_local(async move {
+                    let done = gio::spawn_blocking(move || media::decode(&path, 256)).await;
+                    if let Ok(Ok(preview)) = done {
+                        p.set_paintable(Some(&viewer::texture(&preview)));
+                    }
+                });
+            }
+        }
+        body.append(&grid);
+        body.append(&label(
+            &format!("{} px thumbnails  ·  {} px gaps", cfg.tile, cfg.gap),
+            &["subtle"],
+        ));
+        body
     }
 }
+
 fn main() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id("io.github.dragonstash.DragonStash")
@@ -283,15 +1065,19 @@ fn main() -> glib::ExitCode {
         let explorer = show(Some(app));
         if let Some(path) = &root {
             explorer.load(path.clone(), files.clone());
+        } else {
+            let c = explorer.settings.borrow().clone();
+            // Never recreate a stash folder that was moved or unmounted.
+            if let Some(path) = c.last_stash.filter(|p| c.reopen && p.is_dir()) {
+                explorer.load(path, vec![]);
+            }
         }
     });
     app.run_with_args(&["dragonstash"])
 }
 
 fn show(app: Option<&adw::Application>) -> Explorer {
-    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
     let css = gtk::CssProvider::new();
-    css.load_from_string(include_str!("../data/style.css"));
     gtk::style_context_add_provider_for_display(
         &gdk::Display::default().unwrap(),
         &css,
@@ -300,41 +1086,60 @@ fn show(app: Option<&adw::Application>) -> Explorer {
     let ui = gtk::Builder::from_string(include_str!(concat!(env!("OUT_DIR"), "/explorer.ui")));
     let pages = gio::ListStore::new::<gio::ListStore>();
     let model = gtk::FlattenListModel::new(Some(pages.clone()));
-    let filtered = gtk::FilterListModel::new(Some(model), None::<gtk::Filter>);
-    let selection = gtk::SingleSelection::new(Some(filtered.clone()));
-    let search = search::install(
-        &ui.object("search").unwrap(),
-        &ui.object("tag_box").unwrap(),
-    );
-    let cache_dir = glib::user_cache_dir().join("dragonstash/thumbnails-v2");
-    let (pool, rx) = Pool::start(cache_dir);
+    let filter = gtk::CustomFilter::new(|_| true);
+    let matched = gtk::FilterListModel::new(Some(model.clone()), Some(filter.clone()));
+    let filtered = gtk::SortListModel::new(Some(matched), None::<gtk::Sorter>);
+    let selection = gtk::MultiSelection::new(Some(filtered.clone()));
+    let inspector = inspector::Inspector::new(&ui);
+    let search = search::install(&ui.object("search").unwrap(), &inspector.tags);
+    let cache_dir = if cfg!(test) {
+        std::env::temp_dir().join(format!("dragonstash-test-{}/cache", std::process::id()))
+    } else {
+        glib::user_cache_dir().join("dragonstash/thumbnails-v2")
+    };
+    // A small file, read once before the first frame to avoid a visible jump.
+    let settings = preferences::load();
+    let (pool, rx) = Pool::start(cache_dir, settings.clone());
     let explorer = Explorer(Rc::new(State {
         ui,
         root: Default::default(),
         pages,
+        model,
+        filter,
         filtered,
         selection,
         search,
-        settings: Default::default(),
+        settings: RefCell::new(settings),
+        saves: Cell::new(0),
+        css,
         pool,
         tiles: Default::default(),
+        inspector,
+        nav: Default::default(),
+        groups: Default::default(),
+        page: Cell::new(Page::Library(View::All)),
+        sync: Default::default(),
+        sync_tab: Cell::new(0),
+        seed: Cell::new(1),
+        viewer: Default::default(),
+        viewer_text: Default::default(),
+        working: Cell::new(false),
+        notice: Default::default(),
+        notices: Cell::new(0),
+        narrow: Cell::new(false),
     }));
     let s = explorer.clone();
     glib::spawn_future_local(async move {
         let mut count = 0;
         while let Ok(event) = rx.recv().await {
             match event {
-                Response::Loaded(settings) => {
-                    s.settings.replace(settings);
-                    s.get::<gtk::Button>("settings").set_sensitive(true);
-                }
                 Response::Ready {
                     tickets,
                     job,
                     result,
                 } => s.present(&tickets, job, result),
                 Response::Cleared(result, rebuild) => {
-                    s.get::<gtk::Label>("status").set_label(
+                    s.notice(
                         &result
                             .map(|_| "Cache cleared".to_owned())
                             .unwrap_or_else(|e| e),
@@ -353,176 +1158,14 @@ fn show(app: Option<&adw::Application>) -> Explorer {
     });
     let window = explorer.get::<adw::ApplicationWindow>("window");
     window.set_application(app);
+    explorer.build_chrome();
     explorer.connect();
+    explorer.apply_settings(None);
     window.present();
     explorer
 }
 
-#[test]
-#[ignore = "requires a graphical desktop"]
-fn explorer_smoke() {
-    adw::init().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("stash");
-    let input = dir.path().join("input");
-    assert!(
-        std::process::Command::new("python3")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/fixtures.py"))
-            .arg(&input)
-            .args(["--count", "300"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut files: Vec<_> = (0..300)
-        .map(|i| input.join(format!("Summit {i:04}.png")))
-        .collect();
-    std::fs::write(
-        input.join("Summit 0002.json"),
-        r#"{"tags":{"general":["moon","sky"]}}"#,
-    )
-    .unwrap();
-    let s = show(None);
-    let window = s.get::<adw::ApplicationWindow>("window");
-    let wait = || {
-        let ctx = glib::MainContext::default();
-        let mut start = std::time::Instant::now();
-        let limit = start;
-        while !s.get::<gtk::Button>("open").is_sensitive() || start.elapsed().as_millis() < 500 {
-            if !s.get::<gtk::Button>("open").is_sensitive() {
-                start = std::time::Instant::now();
-            }
-            assert!(limit.elapsed().as_secs() < 20);
-            ctx.iteration(false);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    };
-    files.push(files[0].clone());
-    s.load(root.clone(), files);
-    wait();
-    assert_eq!(s.filtered.n_items(), 300);
-    assert!(s.get::<gtk::Picture>("preview").paintable().is_some());
-    let grid = s.get::<gtk::GridView>("grid");
-    assert!(
-        s.tiles
-            .bound
-            .borrow()
-            .values()
-            .any(|b| b.picture.width() > 0 && b.picture.width() < 220 && b.quality >= 256)
-    );
-    s.selection.set_selected(2);
-    assert_eq!(s.get::<gtk::Label>("filename").text(), "Summit 0002.png");
-    if let Some(path) = std::env::var_os("DRAGONSTASH_SCREENSHOT") {
-        wait();
-        let shot = gtk::Snapshot::new();
-        gtk::WidgetPaintable::new(Some(&window)).snapshot(
-            &shot,
-            window.width() as f64,
-            window.height() as f64,
-        );
-        window
-            .renderer()
-            .unwrap()
-            .render_texture(shot.to_node().unwrap(), None)
-            .save_to_png(path)
-            .unwrap();
-    }
-    assert!(s.tiles.bound.borrow().len() < 300);
-    assert!(
-        s.tiles
-            .bound
-            .borrow()
-            .values()
-            .filter(|b| b.quality > 0)
-            .count()
-            < 80
-    );
-    s.exercise_recycling();
-    let adj = s.get::<gtk::ScrolledWindow>("gallery").vadjustment();
-    for fraction in [0.8, 0.2, 0.9, 0.4, 0.] {
-        adj.set_value(adj.upper() * fraction);
-        for _ in 0..15 {
-            glib::MainContext::default().iteration(false);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    window.set_default_size(1024, 690);
-    let entry = s.get::<gtk::SearchEntry>("search");
-    entry.set_text("tag:moon -tag:sun");
-    wait();
-    assert_eq!(s.filtered.n_items(), 1);
-    assert_eq!(s.get::<gtk::Label>("filename").text(), "Summit 0002.png");
-    assert!(s.tiles.bound.borrow().values().all(|b| b.quality >= 256));
-    entry.set_text("");
-    wait();
-    grid.emit_by_name::<()>("activate", &[&2u32]);
-    wait();
-    let viewer = gtk::Window::list_toplevels()
-        .into_iter()
-        .filter_map(|w| w.downcast::<adw::Window>().ok())
-        .find(|w| w.is_visible() && w.title().as_deref() == Some("DragonStash Viewer"))
-        .unwrap();
-    let controls = viewer.observe_controllers();
-    let keys = controls
-        .iter::<glib::Object>()
-        .flatten()
-        .filter_map(|o| o.downcast::<gtk::EventControllerKey>().ok())
-        .find(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
-        .unwrap();
-    for key in [
-        gdk::Key::Right,
-        gdk::Key::plus,
-        gdk::Key::_0,
-        gdk::Key::Escape,
-    ] {
-        assert!(
-            keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &gdk::ModifierType::empty()])
-        );
-    }
-    wait();
-    assert_eq!(s.selection.selected(), 3);
-    assert!(!viewer.is_visible());
-    std::fs::remove_file(root.join("Summit 0002.png")).unwrap();
-    s.load(root, vec![]);
-    wait();
-    s.get::<gtk::ToggleButton>("missing").set_active(true);
-    assert_eq!(s.get::<gtk::Label>("filename").text(), "Summit 0002.png");
-    assert!(s.get::<gtk::Picture>("preview").paintable().is_none());
-    let movies = dir.path().join("movies");
-    let mut paths = Vec::new();
-    for ext in ["gif", "webm"] {
-        let path = input.join(format!("motion.{ext}"));
-        assert!(
-            std::process::Command::new("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc=size=80x48:rate=5:duration=1"
-                ])
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        paths.push(path);
-    }
-    s.load(movies, paths);
-    wait();
-    wait();
-    s.exercise_hover();
-    let provider = dir.path().join("provider");
-    assert!(
-        std::process::Command::new("python3")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/fixtures.py"))
-            .arg(&provider)
-            .args(["--provider", "--count", "3"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    transfers::smoke(s.clone(), provider);
-    window.close();
-}
+#[cfg(test)]
+mod smoke;
+#[cfg(test)]
+use smoke::shot;

@@ -1,9 +1,10 @@
 //! Local viewer. GTK state stays on the main context. A latest-request queue
 //! bounds navigation work, and just one GStreamer pipeline runs at a time.
 use crate::{
-    library::{self, Item, Revision},
+    library::{self, Revision},
     media::{self, Preview},
     preferences::Settings,
+    widgets::*,
 };
 use adw::prelude::*;
 use anyhow::{Context, Result, ensure};
@@ -23,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-fn texture(p: &Preview) -> gdk::MemoryTexture {
+pub fn texture(p: &Preview) -> gdk::MemoryTexture {
     let format = if p.alpha {
         gdk::MemoryFormat::R8g8b8a8
     } else {
@@ -371,43 +372,45 @@ fn worker(jobs: Receiver<Request>, updates: Sender<Update>, budget: usize) {
     }
 }
 
-struct Viewer {
-    title: gtk::Label,
-    status: gtk::Label,
+/// The list as it was when the viewer opened.
+pub struct Entry {
+    pub id: i64,
+    pub revision: Revision,
+    pub path: PathBuf,
+}
+
+pub struct Viewer {
+    pub widget: gtk::Box,
     picture: gtk::Picture,
     scroll: gtk::ScrolledWindow,
     film: gtk::Box,
+    strip: gtk::ScrolledWindow,
     thumbs: RefCell<Vec<(gtk::Picture, gtk::Label)>>,
-    tags: gtk::Label,
     play: gtk::Button,
     player: RefCell<Option<Hover>>,
-    items: Vec<Item>,
-    root: PathBuf,
-    index: Cell<usize>,
+    items: Vec<Entry>,
+    pub index: Cell<usize>,
     generation: Cell<u64>,
     zoom: Cell<f64>,
     original: Cell<i32>,
     quality: Cell<i32>,
     settings: Settings,
     jobs: Sender<Request>,
-    select: Box<dyn Fn(usize)>,
-}
-
-fn button(icon: &str, tip: &str) -> gtk::Button {
-    gtk::Button::builder()
-        .icon_name(icon)
-        .tooltip_text(tip)
-        .build()
+    select: Box<dyn Fn(usize, i64)>,
+    report: Box<dyn Fn(&str)>,
 }
 
 impl Viewer {
     fn source(&self, i: usize) -> Source {
-        let item = &self.items[i];
+        let e = &self.items[i];
         Source {
-            id: item.id,
-            path: self.root.join(&item.path),
-            revision: item.revision,
+            id: e.id,
+            path: e.path.clone(),
+            revision: e.revision,
         }
+    }
+    pub fn len(&self) -> usize {
+        self.items.len()
     }
     fn fit_edge(&self) -> i32 {
         let w = self.scroll.width();
@@ -428,28 +431,13 @@ impl Viewer {
         self.original.set(0);
         self.resize();
         self.picture.set_paintable(seed.as_ref());
-        self.status.set_text("Loading…");
-        let item = &self.items[index];
-        self.title.set_text(&format!(
-            "{} / {}    {}",
-            index + 1,
-            self.items.len(),
-            item.path.display()
-        ));
-        self.tags.set_text(&if item.tags.is_empty() {
-            String::from("No tags")
-        } else {
-            item.tags
-                .iter()
-                .map(|(c, t)| format!("{c}  ·  {t}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
-        self.play.set_icon_name("media-playback-start-symbolic");
-        self.play.set_sensitive(false);
+        (self.report)("Loading…");
+        (self.select)(index, self.items[index].id);
+        set_icon(&self.play, "play", "Play (Space)");
+        self.play.set_visible(false);
         self.request();
     }
-    fn step(self: &Rc<Self>, delta: isize) {
+    pub fn step(self: &Rc<Self>, delta: isize) {
         let index = self.index.get().saturating_add_signed(delta);
         if index != self.index.get() {
             self.navigate(index, None);
@@ -466,24 +454,39 @@ impl Viewer {
             self.film.remove(&child);
         }
         if self.film.is_visible() {
-            for i in index.saturating_sub(3)..(index + 4).min(self.items.len()) {
+            // As many tiles as fit, with the current one near the middle.
+            let count = (self.strip.width() / 82).clamp(5, 24) as usize;
+            let first = index
+                .saturating_sub(count / 2)
+                .min(self.items.len().saturating_sub(count));
+            for i in first..(first + count).min(self.items.len()) {
                 let picture = gtk::Picture::new();
                 picture.set_content_fit(gtk::ContentFit::Cover);
-                picture.set_size_request(72, 62);
+                picture.set_can_shrink(true);
+                picture.set_size_request(78, 78);
                 let overlay = gtk::Overlay::new();
+                overlay.set_overflow(gtk::Overflow::Hidden);
+                overlay.set_size_request(78, 78);
                 overlay.set_child(Some(&picture));
                 let label = gtk::Label::builder()
                     .halign(gtk::Align::End)
                     .valign(gtk::Align::End)
-                    .css_classes(["osd"])
+                    .css_classes(["duration"])
+                    .visible(false)
                     .build();
                 overlay.add_overlay(&label);
                 let b = gtk::Button::builder()
                     .child(&overlay)
-                    .tooltip_text(self.items[i].path.to_string_lossy())
+                    .tooltip_text(
+                        self.items[i]
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy(),
+                    )
                     .build();
                 if i == index {
-                    b.add_css_class("accent-button");
+                    b.add_css_class("current");
                 }
                 let weak = Rc::downgrade(self);
                 b.connect_clicked(move |_| {
@@ -526,7 +529,8 @@ impl Viewer {
                 && let Ok(p) = u.result
             {
                 pic.set_paintable(Some(&texture(&p)));
-                label.set_text(p.badge.as_deref().unwrap_or(""));
+                label.set_visible(p.badge.is_some());
+                label.set_text(&format!("▷ {}", p.badge.as_deref().unwrap_or("")));
             }
             return;
         }
@@ -541,22 +545,26 @@ impl Viewer {
                 }
                 self.quality.set(edge);
                 self.original.set(edge.max(u.original));
-                self.play.set_sensitive(p.badge.is_some());
+                self.play.set_visible(p.badge.is_some());
                 self.picture.set_paintable(Some(&texture(&p)));
                 self.resize();
-                let text = if let Some(duration) = p.badge {
-                    format!("{duration}   •   Space to play")
-                } else if self.zoom.get() > 0. && self.original.get() > edge {
-                    format!("Showing {edge}px preview • full detail exceeds the viewer limit")
-                } else {
-                    format!(
-                        "{} × {} preview   •   Drag to pan   •   Esc to return",
-                        p.width, p.height
-                    )
+                let limited = self.zoom.get() > 0. && self.original.get() > edge;
+                let text = match p.badge {
+                    Some(duration) => format!("{duration}   ·   Space to play"),
+                    None if limited => {
+                        format!("Showing {edge} px, full detail exceeds the viewer limit")
+                    }
+                    None => self.zoom_text(),
                 };
-                self.status.set_text(&text);
+                (self.report)(&text);
             }
-            Err(e) => self.status.set_text(&e.to_string()),
+            Err(e) => (self.report)(&e.to_string()),
+        }
+    }
+    pub fn zoom_text(&self) -> String {
+        match self.zoom.get() {
+            0. => "Fit to window".into(),
+            z => format!("{:.0}%", z * 100.),
         }
     }
     fn resize(&self) {
@@ -581,7 +589,7 @@ impl Viewer {
             (scale * p.intrinsic_height() as f64).round().max(1.) as i32,
         );
     }
-    fn zoom(self: &Rc<Self>, factor: f64) {
+    pub fn zoom(self: &Rc<Self>, factor: f64) {
         if self.original.get() == 0 {
             return;
         }
@@ -603,27 +611,29 @@ impl Viewer {
             (factor * current).clamp(0.05, 16.)
         });
         self.resize();
+        if self.player.borrow().is_none() {
+            (self.report)(&self.zoom_text());
+        }
         if was_fit && factor > 0. && self.player.borrow().is_none() {
             self.request();
         }
     }
-    fn toggle(self: &Rc<Self>) {
-        if !self.play.is_sensitive() {
+    pub fn toggle(self: &Rc<Self>) {
+        if !self.play.is_visible() {
             return;
         }
         if let Some(player) = self.player.borrow().as_ref() {
             let resume = player.paused.fetch_xor(true, Ordering::Relaxed);
-            self.play.set_icon_name(if resume {
-                "media-playback-pause-symbolic"
-            } else {
-                "media-playback-start-symbolic"
-            });
-            self.status
-                .set_text(if resume { "Playing" } else { "Paused" });
+            set_icon(
+                &self.play,
+                if resume { "pause" } else { "play" },
+                "Play or pause (Space)",
+            );
+            (self.report)(if resume { "Playing" } else { "Paused" });
             return;
         }
-        self.play.set_icon_name("media-playback-pause-symbolic");
-        self.status.set_text("Playing");
+        set_icon(&self.play, "pause", "Pause (Space)");
+        (self.report)("Playing");
         let weak = Rc::downgrade(self);
         let player = playback(
             self.source(self.index.get()).path,
@@ -633,9 +643,8 @@ impl Viewer {
             edge_limit(self.settings.viewer_ram.max(32 << 20)).clamp(1, 2160),
             move |error| {
                 if let Some(v) = weak.upgrade() {
-                    v.status
-                        .set_text(&format!("Playback unavailable • {error}"));
-                    v.play.set_sensitive(false);
+                    (v.report)(&format!("Playback unavailable. {error}"));
+                    v.play.set_visible(false);
                     // The failed stream has already stopped. Navigation drops
                     // its handle after this callback has left the main loop.
                 }
@@ -643,67 +652,32 @@ impl Viewer {
         );
         self.player.replace(Some(player));
     }
-}
-
-fn fullscreen(window: &adw::Window) {
-    if window.is_fullscreen() {
-        window.unfullscreen()
-    } else {
-        window.fullscreen()
+    /// Stop playback and decoding before the widget goes away.
+    pub fn stop(&self) {
+        self.jobs.close();
+        self.player.take();
+    }
+    pub fn fullscreen(&self, on: bool) {
+        self.strip.set_visible(!on);
     }
 }
 
 pub fn show(
-    parent: &adw::ApplicationWindow,
-    items: Vec<Item>,
-    root: PathBuf,
+    items: Vec<Entry>,
     index: usize,
     seed: Option<gdk::Paintable>,
     settings: Settings,
-    select: impl Fn(usize) + 'static,
-) {
-    if index >= items.len() {
-        return;
-    }
-    let window = adw::Window::builder()
-        .transient_for(parent)
-        .modal(true)
-        .destroy_with_parent(true)
-        .title("DragonStash Viewer")
-        .default_width(1080)
-        .default_height(740)
-        .build();
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    window.set_content(Some(&content));
-    let header = adw::HeaderBar::new();
-    let title = gtk::Label::builder()
-        .ellipsize(gtk::pango::EllipsizeMode::Middle)
-        .max_width_chars(40)
-        .build();
-    header.set_title_widget(Some(&title));
-    let prev = button("go-previous-symbolic", "Previous (←)");
-    let next = button("go-next-symbolic", "Next (→)");
-    let play = button("media-playback-start-symbolic", "Play or pause (Space)");
-    let fit = button("zoom-fit-best-symbolic", "Fit (0)");
-    let actual = button("zoom-original-symbolic", "Actual size (1)");
-    let smaller = button("zoom-out-symbolic", "Zoom out (−)");
-    let larger = button("zoom-in-symbolic", "Zoom in (+)");
-    let full = button("view-fullscreen-symbolic", "Fullscreen (F11)");
-    let strip = button("view-grid-symbolic", "Toggle filmstrip");
-    let info = button("sidebar-show-right-symbolic", "Toggle tags");
-    for b in [&prev, &next, &play] {
-        header.pack_start(b);
-    }
-    for b in [&info, &strip, &full, &actual, &fit, &larger, &smaller] {
-        header.pack_end(b);
-    }
-    content.append(&header);
-    let center = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    select: impl Fn(usize, i64) + 'static,
+    report: impl Fn(&str) + 'static,
+) -> Rc<Viewer> {
+    let widget = vbox(0);
+    widget.add_css_class("viewer");
+    widget.set_hexpand(true);
     let picture = gtk::Picture::new();
     picture.set_content_fit(gtk::ContentFit::Contain);
     // Keep an explicit container so the viewport can fill the window while the
     // picture itself is centered at an exact zoom.
-    let canvas = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let canvas = hbox(0);
     picture.set_hexpand(true);
     picture.set_vexpand(true);
     canvas.append(&picture);
@@ -711,52 +685,52 @@ pub fn show(
         .child(&canvas)
         .hexpand(true)
         .vexpand(true)
+        .focusable(true)
         .build();
-    center.append(&scroll);
-    let tags = gtk::Label::builder()
-        .selectable(true)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .xalign(0.)
-        .yalign(0.)
-        .css_classes(["panel"])
-        .build();
-    let sidebar = gtk::ScrolledWindow::builder()
-        .child(&tags)
-        .width_request(250)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .visible(false)
-        .build();
-    center.append(&sidebar);
-    content.append(&center);
-    let film = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let over = gtk::Overlay::new();
+    over.set_child(Some(&scroll));
+    let play = icon_button("play", "Play (Space)");
+    play.add_css_class("play");
+    play.set_halign(gtk::Align::Center);
+    play.set_valign(gtk::Align::End);
+    play.set_visible(false);
+    over.add_overlay(&play);
+    let steps = [
+        ("previous", "Previous (←)", gtk::Align::Start, -1),
+        ("next", "Next (→)", gtk::Align::End, 1),
+    ]
+    .map(|(name, tip, align, step)| {
+        let b = icon_button(name, tip);
+        b.add_css_class("step");
+        b.set_halign(align);
+        b.set_valign(gtk::Align::Center);
+        over.add_overlay(&b);
+        (b, step)
+    });
+    widget.append(&over);
+    let film = hbox(4);
     film.set_halign(gtk::Align::Center);
-    let strip_scroll = gtk::ScrolledWindow::builder()
+    let strip = gtk::ScrolledWindow::builder()
         .child(&film)
+        .css_classes(["film"])
         .vscrollbar_policy(gtk::PolicyType::Never)
+        .hscrollbar_policy(gtk::PolicyType::External)
         .build();
-    content.append(&strip_scroll);
-    let status = gtk::Label::builder()
-        .css_classes(["status"])
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .build();
-    content.append(&status);
+    widget.append(&strip);
     let (jobs, requests) = bounded(1);
     let (tx, rx) = bounded(1);
     let budget = settings.viewer_ram;
     thread::spawn(move || worker(requests, tx, budget));
     let viewer = Rc::new(Viewer {
-        title,
-        status,
+        widget,
         picture,
         scroll,
         film,
+        strip,
         thumbs: Default::default(),
-        tags,
         play: play.clone(),
         player: Default::default(),
         items,
-        root,
         index: Cell::new(index),
         generation: Cell::new(0),
         zoom: Cell::new(0.),
@@ -765,6 +739,7 @@ pub fn show(
         settings,
         jobs,
         select: Box::new(select),
+        report: Box::new(report),
     });
     let weak = Rc::downgrade(&viewer);
     glib::spawn_future_local(async move {
@@ -775,45 +750,27 @@ pub fn show(
             v.update(update);
         }
     });
-
-    let bind = |button: &gtk::Button, action: fn(&Rc<Viewer>)| {
+    for (b, step) in steps {
         let weak = Rc::downgrade(&viewer);
-        button.connect_clicked(move |_| {
+        b.connect_clicked(move |_| {
             if let Some(v) = weak.upgrade() {
-                action(&v);
+                v.step(step);
             }
         });
-    };
-    bind(&prev, |v| v.step(-1));
-    bind(&next, |v| v.step(1));
-    bind(&play, Viewer::toggle);
-    bind(&fit, |v| v.zoom(0.));
-    bind(&actual, |v| v.zoom(1.));
-    bind(&larger, |v| v.zoom(1.25));
-    bind(&smaller, |v| v.zoom(0.8));
-    let weak = window.downgrade();
-    full.connect_clicked(move |_| {
-        if let Some(window) = weak.upgrade() {
-            fullscreen(&window);
-        }
-    });
-    info.connect_clicked(move |_| sidebar.set_visible(!sidebar.is_visible()));
+    }
     let weak = Rc::downgrade(&viewer);
-    strip.connect_clicked(move |_| {
+    play.connect_clicked(move |_| {
         if let Some(v) = weak.upgrade() {
-            let visible = !strip_scroll.is_visible();
-            strip_scroll.set_visible(visible);
-            v.film.set_visible(visible);
-            v.request();
+            v.toggle();
         }
     });
-
     let drag = gtk::GestureDrag::new();
     let origin = Rc::new(Cell::new((0., 0.)));
     let weak = Rc::downgrade(&viewer);
     let start = origin.clone();
     drag.connect_drag_begin(move |_, _, _| {
         if let Some(v) = weak.upgrade() {
+            v.scroll.grab_focus();
             start.set((
                 v.scroll.hadjustment().value(),
                 v.scroll.vadjustment().value(),
@@ -829,37 +786,15 @@ pub fn show(
         }
     });
     viewer.picture.add_controller(drag);
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // Wait for a real allocation before choosing decode and strip sizes.
     let weak = Rc::downgrade(&viewer);
-    let win = window.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        let (Some(v), Some(window)) = (weak.upgrade(), win.upgrade()) else {
-            return glib::Propagation::Proceed;
-        };
-        match key {
-            gdk::Key::Escape => window.close(),
-            gdk::Key::F11 | gdk::Key::f => fullscreen(&window),
-            gdk::Key::Left => v.step(-1),
-            gdk::Key::Right => v.step(1),
-            gdk::Key::space => v.toggle(),
-            gdk::Key::_0 => v.zoom(0.),
-            gdk::Key::_1 => v.zoom(1.),
-            gdk::Key::plus | gdk::Key::equal => v.zoom(1.25),
-            gdk::Key::minus => v.zoom(0.8),
-            _ => return glib::Propagation::Proceed,
+    glib::idle_add_local_once(move || {
+        if let Some(v) = weak.upgrade() {
+            v.scroll.grab_focus();
+            v.navigate(v.index.get(), seed);
         }
-        glib::Propagation::Stop
     });
-    window.add_controller(keys);
-    window.present();
-    viewer.navigate(index, seed);
-    window.connect_close_request(move |_| {
-        viewer.jobs.close();
-        viewer.player.take();
-        (viewer.select)(viewer.index.get());
-        glib::Propagation::Proceed
-    });
+    viewer
 }
 
 #[test]

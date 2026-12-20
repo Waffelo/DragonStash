@@ -1,3 +1,7 @@
+#[path = "accounts.rs"]
+pub mod accounts;
+#[path = "organize.rs"]
+pub mod organize;
 #[path = "sync.rs"]
 pub mod sync;
 // Local library. File work is sequential per import and never runs on GTK.
@@ -16,13 +20,54 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
 
-#[derive(Clone, Debug)]
+static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Provider details linked to verified local bytes.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct PostInfo {
+    pub id: i64,
+    pub account: String,
+    pub rating: Option<String>,
+    pub score: Option<i64>,
+    /// SQLite booleans arrive as integers.
+    pub active: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Image,
+    Gif,
+    Video,
+}
+pub fn kind(path: &Path) -> Kind {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("gif") => Kind::Gif,
+        _ if crate::media::is_video(path) => Kind::Video,
+        _ => Kind::Image,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Item {
     pub id: i64,
     pub path: PathBuf,
     pub missing: bool,
     pub revision: Revision,
+    /// Provider categories followed by the separate `personal` group.
     pub tags: Vec<(String, String)>,
+    pub size: u64,
+    pub added: i64,
+    pub starred: bool,
+    pub note: String,
+    pub collections: Vec<i64>,
+    pub post: Option<PostInfo>,
+}
+
+impl Item {
+    pub fn kind(&self) -> Kind {
+        kind(&self.path)
+    }
 }
 
 /// Inode and nanosecond change time also cover same-length replacements.
@@ -44,7 +89,20 @@ pub struct Library {
     has_tags: bool,
     remote: bool,
     offline: bool,
+    file: PathBuf,
+    /// False only for an older offline index that cannot be migrated yet.
+    organized: bool,
 }
+
+type MediaRow = (
+    i64,
+    String,
+    i64,
+    bool,
+    String,
+    Option<String>,
+    Option<String>,
+);
 
 // Prefer a local database for unidentified filesystems too (including FUSE).
 fn local_mount(path: &Path, mounts: &str) -> bool {
@@ -152,7 +210,7 @@ async fn connect(
     }: Location,
 ) -> Result<Library> {
     let options = SqliteConnectOptions::new()
-        .filename(file)
+        .filename(&file)
         .read_only(offline)
         .create_if_missing(!offline);
     let db = SqlitePoolOptions::new()
@@ -160,19 +218,31 @@ async fn connect(
         .connect_with(options)
         .await?;
     if !offline {
-        sqlx::migrate!("./migrations").run(&db).await?;
+        MIGRATIONS.run(&db).await?;
     }
     // Older indexes may be read-only until their share is remounted.
     let has_tags = !offline || sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'media_tags' AND type = 'table')")
         .fetch_one(&db).await?;
-    Ok(Library {
+    let organized = !offline
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'moves')",
+        )
+        .fetch_one(&db)
+        .await?;
+    let library = Library {
         has_tags,
         root,
         db,
         remote,
         offline,
-    })
+        file,
+        organized,
+    };
+    if !offline {
+        library.replay_moves().await?;
+    }
+    Ok(library)
 }
 
 fn present(location: &Path) -> bool {
@@ -405,7 +475,7 @@ impl Library {
         let expected = hash.clone();
         spawn_blocking(move || place(root, source, expected, remote)).await??;
         sqlx::query(
-            "INSERT INTO media(path, sha256) VALUES (?, ?)
+            "INSERT INTO media(path, sha256, added) VALUES (?, ?, unixepoch())
            ON CONFLICT(sha256) DO UPDATE SET path = excluded.path
            ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256",
         )
@@ -425,15 +495,25 @@ impl Library {
 
     pub async fn page(&self, after: i64, limit: i64) -> Result<Vec<Item>> {
         let mut tx = self.db.begin().await?;
-        let rows: Vec<(i64, String)> =
-            sqlx::query_as("SELECT id, path FROM media WHERE id > ? ORDER BY id LIMIT ?")
-                .bind(after)
-                .bind(limit)
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows: Vec<MediaRow> = sqlx::query_as(if self.organized {
+            "SELECT m.id,m.path,m.added,s.media_id IS NOT NULL,coalesce(n.body,''),
+             (SELECT group_concat(collection_id) FROM collection_media c WHERE c.media_id=m.id),
+             (SELECT json_object('id',f.post_id,'account',f.account,'active',f.active,
+                'rating',json_extract(f.record,'$.rating'),'score',json_extract(f.record,'$.score'))
+              FROM transfers t JOIN favorites f ON f.account=t.account AND f.post_id=t.post_id
+              WHERE t.local_hash=m.sha256 ORDER BY f.active DESC,t.id DESC LIMIT 1)
+             FROM media m LEFT JOIN stars s ON s.media_id=m.id LEFT JOIN notes n ON n.media_id=m.id
+             WHERE m.id>? ORDER BY m.id LIMIT ?"
+        } else {
+            "SELECT id,path,0,0,'',NULL,NULL FROM media WHERE id>? ORDER BY id LIMIT ?"
+        })
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
         let mut tags = std::collections::HashMap::<i64, Vec<(String, String)>>::new();
         if self.has_tags
-            && let Some((last, _)) = rows.last()
+            && let Some((last, ..)) = rows.last()
         {
             let grouped: Vec<(i64, String, String)> = sqlx::query_as(
                 "SELECT mt.media_id, t.category, t.name FROM media_tags mt
@@ -449,22 +529,49 @@ impl Library {
                 tags.entry(id).or_default().push((category, name));
             }
         }
+        if self.organized
+            && let Some((last, ..)) = rows.last()
+        {
+            let personal: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT media_id,name FROM personal_tags WHERE media_id>? AND media_id<=? ORDER BY media_id,name",
+            )
+            .bind(after)
+            .bind(*last)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (id, name) in personal {
+                tags.entry(id).or_default().push(("personal".into(), name));
+            }
+        }
         tx.commit().await?;
         let root = self.root.clone();
         let (offline, remote) = (self.offline, self.remote);
         spawn_blocking(move || {
             let available = !offline && online(&root, remote);
             rows.into_iter()
-                .map(|(id, name)| {
+                .map(|(id, name, added, starred, note, groups, post)| {
                     let path = PathBuf::from(name);
                     ensure!(valid_relative(&path), "Invalid stored path");
-                    let rev = available.then(|| revision(&root.join(&path))).flatten();
+                    let full = root.join(&path);
+                    let rev = available.then(|| revision(&full)).flatten();
                     Ok(Item {
                         id,
                         path,
                         missing: rev.is_none(),
                         revision: rev.unwrap_or_default(),
                         tags: tags.remove(&id).unwrap_or_default(),
+                        size: rev
+                            .and_then(|_| full.metadata().ok())
+                            .map_or(0, |m| m.len()),
+                        added,
+                        starred,
+                        note,
+                        collections: groups
+                            .iter()
+                            .flat_map(|g| g.split(','))
+                            .filter_map(|g| g.parse().ok())
+                            .collect(),
+                        post: post.and_then(|p| serde_json::from_str(&p).ok()),
                     })
                 })
                 .collect()

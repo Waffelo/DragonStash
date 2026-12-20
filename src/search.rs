@@ -1,6 +1,9 @@
 //! Bare terms match filenames or exact tags. Explicit tag: and file: scopes
 //! disambiguate a tag from an identically named file. All terms must hold.
-use crate::library::Item;
+use crate::{
+    library::{Item, Kind},
+    widgets::*,
+};
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::RefCell,
@@ -13,6 +16,9 @@ enum Scope {
     Any,
     Tag,
     File,
+    Type,
+    Rating,
+    Post,
 }
 
 struct Term {
@@ -29,6 +35,12 @@ fn parse(token: &str) -> Option<Term> {
         (Scope::Tag, tag)
     } else if let Some(file) = body.strip_prefix("file:") {
         (Scope::File, file)
+    } else if let Some(kind) = body.strip_prefix("type:") {
+        (Scope::Type, kind)
+    } else if let Some(rating) = body.strip_prefix("rating:") {
+        (Scope::Rating, rating)
+    } else if let Some(post) = body.strip_prefix("id:").or(body.strip_prefix('#')) {
+        (Scope::Post, post)
     } else {
         (Scope::Any, body)
     };
@@ -41,17 +53,42 @@ fn parse(token: &str) -> Option<Term> {
 
 pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
     let terms: Vec<_> = query.split_whitespace().filter_map(parse).collect();
-    let use_path = terms.iter().any(|t| t.scope != Scope::Tag);
+    let use_path = terms
+        .iter()
+        .any(|t| matches!(t.scope, Scope::Any | Scope::File));
     move |item| {
         let path = use_path.then(|| item.path.to_string_lossy().to_lowercase());
         terms.iter().all(|term| {
-            let matched = (term.scope != Scope::Tag
-                && path.as_ref().is_some_and(|p| p.contains(&term.value)))
-                || (term.scope != Scope::File
-                    && item
-                        .tags
-                        .iter()
-                        .any(|(_, name)| name.eq_ignore_ascii_case(&term.value)));
+            let tag = || {
+                item.tags
+                    .iter()
+                    .any(|(_, name)| name.eq_ignore_ascii_case(&term.value))
+            };
+            let file = || path.as_ref().is_some_and(|p| p.contains(&term.value));
+            let post = || {
+                item.post
+                    .as_ref()
+                    .is_some_and(|p| term.value.parse() == Ok(p.id))
+            };
+            let matched = match term.scope {
+                Scope::Any => file() || tag() || post(),
+                Scope::Tag => tag(),
+                Scope::File => file(),
+                Scope::Post => post(),
+                Scope::Type => {
+                    term.value
+                        == match item.kind() {
+                            Kind::Image => "image",
+                            Kind::Gif => "gif",
+                            Kind::Video => "video",
+                        }
+                }
+                Scope::Rating => item
+                    .post
+                    .as_ref()
+                    .and_then(|p| p.rating.as_deref())
+                    .is_some_and(|r| term.value.starts_with(r)),
+            };
             matched != term.exclude
         })
     }
@@ -59,20 +96,28 @@ pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
 
 // Sorted by tag name for logarithmic prefix lookup on each search change.
 #[derive(Default)]
-pub struct Index(BTreeMap<String, usize>);
+pub struct Index(pub BTreeMap<String, usize>);
 
-pub fn index(items: &[Item]) -> Index {
-    let mut counts = Index::default();
-    let mut seen = HashSet::new();
-    for item in items {
-        seen.clear();
-        for (_, name) in &item.tags {
-            if seen.insert(name) {
-                *counts.0.entry(name.clone()).or_default() += 1;
+impl Index {
+    pub fn add(&mut self, items: &[Item]) {
+        let mut seen = HashSet::new();
+        for item in items {
+            seen.clear();
+            for (_, name) in &item.tags {
+                if seen.insert(name) {
+                    *self.0.entry(name.clone()).or_default() += 1;
+                }
             }
         }
     }
-    counts
+    /// Follow a personal tag edit without recounting the library.
+    pub fn adjust(&mut self, name: &str, delta: isize) {
+        let n = self.0.entry(name.to_owned()).or_default();
+        *n = n.saturating_add_signed(delta);
+        if *n == 0 {
+            self.0.remove(name);
+        }
+    }
 }
 
 fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, usize, bool)> {
@@ -80,7 +125,7 @@ fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, usize, bo
     let Some(term) = parse(token) else {
         return vec![];
     };
-    if term.scope == Scope::File {
+    if !matches!(term.scope, Scope::Any | Scope::Tag) {
         return vec![];
     }
     counts
@@ -97,7 +142,9 @@ fn tag_query(query: &str, name: &str, exclude: bool, complete: bool) -> String {
     if complete {
         tokens.pop();
     }
-    tokens.retain(|token| !parse(token).is_some_and(|t| t.scope != Scope::File && t.value == name));
+    tokens.retain(|token| {
+        !parse(token).is_some_and(|t| matches!(t.scope, Scope::Any | Scope::Tag) && t.value == name)
+    });
     let tag = format!("{}tag:{name}", if exclude { "-" } else { "" });
     tokens.push(&tag);
     tokens.join(" ") + " "
@@ -148,61 +195,104 @@ pub struct Search {
     tags: gtk::Box,
     counts: Rc<RefCell<Index>>,
     popup: gtk::Popover,
+    closed: Rc<RefCell<HashSet<&'static str>>>,
 }
 
 impl Search {
     pub fn set_index(&self, counts: Index) {
         self.popup.popdown();
         self.counts.replace(counts);
-        self.inspect(None);
     }
 
-    pub fn inspect(&self, item: Option<&Item>) {
-        while let Some(child) = self.tags.first_child() {
-            self.tags.remove(&child);
-        }
+    pub fn adjust(&self, name: &str, delta: isize) {
+        self.counts.borrow_mut().adjust(name, delta);
+    }
+    pub fn inspect(&self, item: Option<&Item>, numbers: bool, remove: Rc<dyn Fn(&str)>) {
+        clear(&self.tags);
         let Some(item) = item else { return };
         let counts = self.counts.borrow();
-        let mut tags: Vec<_> = item.tags.iter().collect();
-        tags.sort_unstable();
-        tags.dedup();
-        let mut category = None;
-        for (group, name) in tags {
-            if category != Some(group) {
-                let header = gtk::Label::new(Some(&group.to_uppercase()));
-                header.set_xalign(0.);
-                header.set_margin_top(8);
-                header.add_css_class("caption");
-                header.add_css_class("dim-label");
-                self.tags.append(&header);
-                category = Some(group);
+        const ORDER: [&str; 9] = [
+            "personal",
+            "artist",
+            "character",
+            "copyright",
+            "species",
+            "general",
+            "lore",
+            "meta",
+            "invalid",
+        ];
+        for group in ORDER {
+            let names: Vec<_> = item
+                .tags
+                .iter()
+                .filter(|(g, _)| g == group)
+                .map(|(_, n)| n)
+                .collect();
+            if names.is_empty() {
+                continue;
             }
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-            row.append(&tag_button(
-                &self.entry,
-                name,
-                counts.0.get(name).copied().unwrap_or(1),
-                false,
-                false,
-            ));
-            let minus = gtk::Button::from_icon_name("list-remove-symbolic");
-            minus.add_css_class("flat");
-            minus.set_tooltip_text(Some(&format!("Exclude {name}")));
-            let entry = self.entry.downgrade();
-            let name = name.clone();
-            minus.connect_clicked(move |_| {
-                if let Some(entry) = entry.upgrade() {
-                    choose(&entry, &name, true, false)
+            let head = gtk::ToggleButton::new();
+            head.add_css_class("flat");
+            head.add_css_class("tag-head");
+            let r = hbox(8);
+            r.append(&icon("down"));
+            let title = label(&(group[..1].to_uppercase() + &group[1..]), &[]);
+            title.set_hexpand(true);
+            r.append(&title);
+            r.append(&label(&names.len().to_string(), &["subtle"]));
+            head.set_child(Some(&r));
+            self.tags.append(&head);
+            let list = vbox(0);
+            let closed = self.closed.borrow().contains(group);
+            head.set_active(!closed);
+            list.set_visible(!closed);
+            let (l, memory) = (list.clone(), self.closed.clone());
+            head.connect_toggled(move |h| {
+                l.set_visible(h.is_active());
+                if h.is_active() {
+                    memory.borrow_mut().remove(group);
+                } else {
+                    memory.borrow_mut().insert(group);
                 }
             });
-            row.append(&minus);
-            self.tags.append(&row);
+            for name in names {
+                let row = hbox(0);
+                row.add_css_class("tag-row");
+                let count = counts.0.get(name).copied().unwrap_or(1);
+                let b = tag_button(&self.entry, name, count, false, false);
+                b.add_css_class("tag");
+                let parts = b.child().unwrap();
+                parts
+                    .first_child()
+                    .unwrap()
+                    .add_css_class(&format!("tag-{group}"));
+                parts.last_child().unwrap().set_visible(numbers);
+                row.append(&b);
+                let personal = group == "personal";
+                let x = icon_button(
+                    if personal { "close" } else { "minus" },
+                    &format!("{} {name}", if personal { "Remove" } else { "Exclude" }),
+                );
+                x.add_css_class("minus");
+                let (entry, name, remove) = (self.entry.downgrade(), name.clone(), remove.clone());
+                x.connect_clicked(move |_| {
+                    if personal {
+                        remove(&name);
+                    } else if let Some(entry) = entry.upgrade() {
+                        choose(&entry, &name, true, false);
+                    }
+                });
+                row.append(&x);
+                list.append(&row);
+            }
+            self.tags.append(&list);
         }
     }
 }
 
 pub fn install(entry: &gtk::SearchEntry, tag_box: &gtk::Box) -> Search {
-    entry.set_placeholder_text(Some("Search files or tags"));
+    entry.set_placeholder_text(Some("Search tags, artists, or post IDs"));
     entry.set_tooltip_text(Some("Combine tags and filenames with spaces. Use - to exclude, tag: for exact tags or file: for paths."));
     let counts = Rc::new(RefCell::new(Index::default()));
     let popup = gtk::Popover::builder()
@@ -274,6 +364,7 @@ pub fn install(entry: &gtk::SearchEntry, tag_box: &gtk::Box) -> Search {
         tags: tag_box.clone(),
         counts,
         popup,
+        closed: Default::default(),
     }
 }
 
@@ -284,12 +375,11 @@ mod tests {
         Item {
             id: 1,
             path: path.into(),
-            missing: false,
-            revision: Default::default(),
             tags: tags
                 .iter()
                 .map(|name| ("general".into(), name.to_string()))
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -302,11 +392,25 @@ mod tests {
         assert!(!predicate("-dragon")(&a));
         assert!(!predicate("drag")(&a));
         assert!(predicate(" - tag: ")(&a));
+        assert!(predicate("type:image -type:gif -rating:s -id:5")(&a));
+        let post = Item {
+            post: Some(crate::library::PostInfo {
+                id: 482,
+                rating: Some("q".into()),
+                ..Default::default()
+            }),
+            ..item("b.webm", &[])
+        };
+        assert!(predicate("482 #482 id:482 type:video rating:questionable")(
+            &post
+        ));
+        assert!(!predicate("48")(&post));
     }
 
     #[test]
     fn completions_count_files_and_preserve_negation() {
-        let counts = index(&[item("a", &["dog", "dog", "dragon"]), item("b", &["dog"])]);
+        let mut counts = Index::default();
+        counts.add(&[item("a", &["dog", "dog", "dragon"]), item("b", &["dog"])]);
         let result = suggestions(&counts, "snow -D");
         assert_eq!(result.len(), 2);
         assert_eq!(

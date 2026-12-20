@@ -1,7 +1,19 @@
+//! Saved settings, the generated theme and the Preferences page.
+use crate::{
+    Explorer, engine,
+    library::sync::{Options, Sidecar},
+    scheduler::Pool,
+    widgets::*,
+};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, rc::Rc};
+use std::{
+    cell::Cell,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 const MIB: usize = 1024 * 1024;
 const GIB: u64 = 1024 * MIB as u64;
@@ -21,7 +33,32 @@ pub struct Settings {
     pub adaptive: bool,
     pub idle: bool,
     pub hardware: bool,
+    /// Dark, light, or follow the desktop.
+    pub theme: u32,
+    pub comfortable: bool,
+    pub corners: u32,
+    pub tile: i32,
+    pub gap: i32,
+    pub gif_badges: bool,
+    pub durations: bool,
+    pub filenames: bool,
+    pub tag_counts: bool,
+    pub accent: u32,
+    pub list: bool,
+    pub sort: u32,
+    /// Never, questionable and explicit, or everything.
+    pub blur: u32,
+    pub hide_unfocused: bool,
+    pub disk_cache: bool,
+    pub reopen: bool,
+    pub last_stash: Option<PathBuf>,
+    /// File rules for future downloads. Filters belong to each account.
+    pub files: Options,
 }
+
+pub const ACCENTS: [&str; 6] = [
+    "#ff9248", "#f5c451", "#6fcb97", "#62a8f0", "#b197fc", "#f08490",
+];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -49,7 +86,101 @@ impl Settings {
             adaptive: true,
             idle: false,
             hardware: true,
+            theme: 0,
+            comfortable: false,
+            corners: 0,
+            tile: 172,
+            gap: 4,
+            gif_badges: true,
+            durations: true,
+            filenames: false,
+            tag_counts: true,
+            accent: 0,
+            list: false,
+            sort: 0,
+            blur: 0,
+            hide_unfocused: false,
+            disk_cache: true,
+            reopen: true,
+            last_stash: None,
+            files: Options::default(),
         }
+    }
+    /// Apply only the performance part of a profile.
+    fn with_profile(&self, index: u32) -> Self {
+        let p = Self::profile(index);
+        Self {
+            ram: p.ram,
+            viewer_ram: p.viewer_ram,
+            disk: p.disk,
+            workers: p.workers,
+            rows: p.rows,
+            neighbors: p.neighbors,
+            hover: p.hover,
+            hover_ms: p.hover_ms,
+            progressive: p.progressive,
+            adaptive: p.adaptive,
+            idle: p.idle,
+            hardware: p.hardware,
+            ..self.clone()
+        }
+    }
+    pub fn disk_budget(&self) -> u64 {
+        if self.disk_cache { self.disk } else { 0 }
+    }
+
+    /// Named colors and sizes consumed by style.css.
+    pub fn css(&self, dark: bool) -> String {
+        let accent = ACCENTS[self.accent as usize];
+        let colors = if dark {
+            [
+                ("bg", "#171717"),
+                ("head", "#242424"),
+                ("panel", "#1f1f1f"),
+                ("card", "#222222"),
+                ("raised", "#2b2b2b"),
+                ("field", "#333333"),
+                ("tile", "#262626"),
+                ("line", "#333333"),
+                ("text", "#eeeeee"),
+                ("dim", "#a3a3a3"),
+                ("good", "#78d6a0"),
+                ("bad", "#f08a84"),
+                ("viewer", "#111111"),
+            ]
+        } else {
+            [
+                ("bg", "#f7f7f7"),
+                ("head", "#ebebeb"),
+                ("panel", "#f0f0f0"),
+                ("card", "#ffffff"),
+                ("raised", "#e4e4e4"),
+                ("field", "#ffffff"),
+                ("tile", "#dedede"),
+                ("line", "#d2d2d2"),
+                ("text", "#1c1c1c"),
+                ("dim", "#5e5e5e"),
+                ("good", "#19713f"),
+                ("bad", "#b3261e"),
+                ("viewer", "#dddddd"),
+            ]
+        };
+        let mut css = format!("@define-color ds_accent {accent};\n");
+        for (name, value) in colors {
+            css.push_str(&format!("@define-color ds_{name} {value};\n"));
+        }
+        // Sizes are substituted because GTK 4.14 has no CSS variables.
+        css.push_str(
+            &include_str!("../data/style.css")
+                .replace("@ds_rowpx", if self.comfortable { "40px" } else { "32px" })
+                .replace(
+                    "@ds_settingpx",
+                    if self.comfortable { "60px" } else { "51px" },
+                )
+                .replace("@ds_gappx", &format!("{}px", self.gap as f32 / 2.))
+                .replace("@ds_cornerpx", &format!("{}px", self.corners)),
+        );
+        css
     }
 
     fn bounded(mut self) -> Self {
@@ -60,11 +191,25 @@ impl Settings {
         self.rows = self.rows.min(16);
         self.neighbors = self.neighbors.min(12);
         self.hover_ms = self.hover_ms.clamp(100, 3000);
+        self.theme = self.theme.min(2);
+        self.accent = self.accent.min(ACCENTS.len() as u32 - 1);
+        self.corners = self.corners.min(24);
+        self.tile = self.tile.clamp(96, 360);
+        self.gap = self.gap.clamp(0, 24);
+        self.sort = self.sort.min(4);
+        self.blur = self.blur.min(2);
         self
     }
 }
 
-fn path() -> std::path::PathBuf {
+fn path() -> PathBuf {
+    // Tests drive the real window and must never touch the user's settings.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!(
+            "dragonstash-test-{}/preferences.json",
+            std::process::id()
+        ));
+    }
     glib::user_config_dir().join("dragonstash/preferences.json")
 }
 
@@ -90,233 +235,829 @@ fn save(path: &Path, settings: &Settings) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn group(page: &adw::PreferencesPage, title: &str) -> adw::PreferencesGroup {
-    let g = adw::PreferencesGroup::new();
-    g.set_title(title);
-    page.add(&g);
-    g
-}
-
-fn spin(g: &adw::PreferencesGroup, title: &str, min: u32, max: u32, step: u32) -> adw::SpinRow {
-    let row = adw::SpinRow::with_range(min.into(), max.into(), step.into());
-    row.set_title(title);
-    g.add(&row);
-    row
-}
-
-fn switch(g: &adw::PreferencesGroup, title: &str) -> adw::SwitchRow {
-    let row = adw::SwitchRow::new();
-    row.set_title(title);
-    g.add(&row);
-    row
-}
-
-#[derive(Clone)]
-struct Controls {
-    ram: adw::SpinRow,
-    viewer: adw::SpinRow,
-    disk: adw::SpinRow,
-    workers: adw::SpinRow,
-    rows: adw::SpinRow,
-    neighbors: adw::SpinRow,
-    delay: adw::SpinRow,
-    hover: adw::SwitchRow,
-    hardware: adw::SwitchRow,
-    progressive: adw::SwitchRow,
-    adaptive: adw::SwitchRow,
-    idle: adw::SwitchRow,
-}
-
-impl Controls {
-    fn set(&self, s: &Settings) {
-        self.ram.set_value((s.ram / MIB) as f64);
-        self.viewer.set_value((s.viewer_ram / MIB) as f64);
-        self.disk.set_value((s.disk / GIB) as f64);
-        self.workers.set_value(s.workers as f64);
-        self.rows.set_value(s.rows as f64);
-        self.neighbors.set_value(s.neighbors as f64);
-        self.delay.set_value(s.hover_ms as f64);
-        self.hover.set_active(s.hover);
-        self.hardware.set_active(s.hardware);
-        self.progressive.set_active(s.progressive);
-        self.adaptive.set_active(s.adaptive);
-        self.idle.set_active(s.idle);
+impl Explorer {
+    /// Apply a change now and save it shortly after the last one.
+    pub fn configure(&self, change: impl FnOnce(&mut Settings)) {
+        let old = self.settings.borrow().clone();
+        let mut next = old.clone();
+        change(&mut next);
+        let next = next.bounded();
+        if next == old {
+            return;
+        }
+        self.settings.replace(next.clone());
+        self.apply_settings(Some(&old));
+        let serial = self.saves.get() + 1;
+        self.saves.set(serial);
+        let s = self.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+            if s.saves.get() == serial {
+                s.save_settings();
+            }
+        });
     }
-
-    fn get(&self) -> Settings {
-        Settings {
-            ram: self.ram.value() as usize * MIB,
-            viewer_ram: self.viewer.value() as usize * MIB,
-            disk: self.disk.value() as u64 * GIB,
-            workers: self.workers.value() as usize,
-            rows: self.rows.value() as usize,
-            neighbors: self.neighbors.value() as usize,
-            hover_ms: self.delay.value() as u64,
-            hover: self.hover.is_active(),
-            hardware: self.hardware.is_active(),
-            progressive: self.progressive.is_active(),
-            adaptive: self.adaptive.is_active(),
-            idle: self.idle.is_active(),
+    fn save_settings(&self) {
+        let settings = self.settings.borrow().clone();
+        let s = self.clone();
+        glib::spawn_future_local(async move {
+            let saved = gio::spawn_blocking(move || save(&path(), &settings)).await;
+            if !matches!(saved, Ok(Ok(()))) {
+                s.notice("Preferences could not be saved");
+            }
+        });
+    }
+    /// Changes inside the debounce window still reach disk on close.
+    pub fn flush_settings(&self) {
+        if self.saves.get() > 0 {
+            let _ = save(&path(), &self.settings.borrow());
+        }
+    }
+    pub fn apply_settings(&self, old: Option<&Settings>) {
+        let s = self.settings.borrow().clone();
+        self.pool.configure(&s);
+        adw::StyleManager::default().set_color_scheme(match s.theme {
+            0 => adw::ColorScheme::ForceDark,
+            1 => adw::ColorScheme::ForceLight,
+            _ => adw::ColorScheme::Default,
+        });
+        self.restyle();
+        if old.is_none_or(|o| {
+            (o.tile, o.list, o.filenames, o.blur) != (s.tile, s.list, s.filenames, s.blur)
+                || (o.gif_badges, o.durations) != (s.gif_badges, s.durations)
+        }) {
+            self.retile();
+        }
+        if old.is_none_or(|o| o.sort != s.sort) {
+            self.resort();
+        }
+        if old.is_none_or(|o| o.tag_counts != s.tag_counts) {
+            self.inspect();
+        }
+        self.stop_hover();
+        self.schedule();
+    }
+    pub fn restyle(&self) {
+        let dark = adw::StyleManager::default().is_dark();
+        self.css.load_from_string(&self.settings.borrow().css(dark));
+        let window = self.get::<adw::ApplicationWindow>("window");
+        if dark {
+            window.remove_css_class("light");
+        } else {
+            window.add_css_class("light");
         }
     }
 
-    fn profile_selector(&self, g: &adw::PreferencesGroup) {
-        let selector = adw::ComboRow::new();
-        selector.set_title("Profile");
-        selector.set_model(Some(&gtk::StringList::new(&[
-            "Power saver",
-            "Balanced",
-            "Performance",
-            "Custom",
-        ])));
-        selector.set_selected(
-            (0..3)
-                .find(|&i| self.get() == Settings::profile(i))
-                .unwrap_or(3),
-        );
-        g.add(&selector);
-        let busy = Rc::new(std::cell::Cell::new(false));
-        let controls = self.clone();
-        let updating = busy.clone();
-        selector.connect_selected_notify(move |s| {
-            if s.selected() < 3 {
-                updating.set(true);
-                controls.set(&Settings::profile(s.selected()));
-                updating.set(false);
-            }
+    pub fn show_preferences(&self, tab: usize) {
+        let page = self.get::<gtk::Box>("preferences_page");
+        clear(&page);
+        let defaults = gtk::Button::with_label("Restore defaults");
+        page.append(&heading("Preferences", &[&defaults]));
+        let current = Rc::new(Cell::new(tab));
+        let s = self.clone();
+        let at = current.clone();
+        defaults.connect_clicked(move |_| {
+            let (a, at) = (s.clone(), at.clone());
+            confirm(
+                &s.get::<adw::ApplicationWindow>("window"),
+                "Restore defaults?",
+                "Your stash, accounts and personal tags are not affected.",
+                "Restore",
+                move || {
+                    a.configure(|c| {
+                        *c = Settings {
+                            last_stash: c.last_stash.clone(),
+                            ..Settings::default()
+                        }
+                    });
+                    a.show_preferences(at.get());
+                },
+            );
         });
-        let custom = {
-            let weak = selector.downgrade();
-            move || {
-                if !busy.get()
-                    && let Some(s) = weak.upgrade()
-                {
-                    s.set_selected(3);
+        let names = [
+            "Appearance",
+            "Storage & files",
+            "Playback",
+            "Performance",
+            "Privacy",
+            "Shortcuts",
+        ];
+        let (bar, buttons) = tabs(&names, tab);
+        page.append(&bar);
+        let stack = gtk::Stack::new();
+        stack.set_vhomogeneous(false);
+        page.append(&stack);
+        let pages = [
+            self.appearance(),
+            self.storage(),
+            self.playback(),
+            self.performance(),
+            self.privacy(),
+            shortcuts(),
+        ];
+        for (i, (button, child)) in buttons.iter().zip(pages).enumerate() {
+            stack.add_named(&child, Some(names[i]));
+            let (stack, at) = (stack.clone(), current.clone());
+            button.connect_toggled(move |b| {
+                if b.is_active() {
+                    stack.set_visible_child_name(names[i]);
+                    at.set(i);
+                }
+            });
+        }
+        stack.set_visible_child_name(names[tab]);
+    }
+
+    fn set<T: 'static>(&self, apply: impl Fn(&mut Settings, T) + 'static) -> Box<dyn Fn(T)> {
+        let s = self.clone();
+        Box::new(move |value| s.configure(|c| apply(c, value)))
+    }
+
+    fn appearance(&self) -> gtk::ScrolledWindow {
+        let c = self.settings.borrow().clone();
+        let (page, main, side) = columns();
+        let g = card(&main, "Interface");
+        row(
+            &g,
+            "Theme",
+            "",
+            &choice(
+                &["Dark", "Light", "System"],
+                c.theme,
+                self.set(|c, v| c.theme = v),
+            ),
+        );
+        row(
+            &g,
+            "Density",
+            "Sets the height of navigation and list rows.",
+            &choice(
+                &["Compact", "Comfortable"],
+                c.comfortable as u32,
+                self.set(|c, v| c.comfortable = v == 1),
+            ),
+        );
+        const CORNERS: [u32; 3] = [0, 4, 10];
+        row(
+            &g,
+            "Thumbnail corners",
+            "",
+            &choice(
+                &["Square", "Soft", "Round"],
+                CORNERS.iter().position(|&v| v >= c.corners).unwrap_or(2) as u32,
+                self.set(|c, v: u32| c.corners = CORNERS[v as usize]),
+            ),
+        );
+        let g = card(&main, "Stash Explorer");
+        row(
+            &g,
+            "Thumbnail size",
+            "",
+            &number(
+                c.tile as f64,
+                96.,
+                360.,
+                4.,
+                self.set(|c, v| c.tile = v as i32),
+            ),
+        );
+        row(
+            &g,
+            "Gap between thumbnails",
+            "",
+            &number(c.gap as f64, 0., 24., 2., self.set(|c, v| c.gap = v as i32)),
+        );
+        row(
+            &g,
+            "Show GIF badges",
+            "",
+            &toggle(c.gif_badges, self.set(|c, v| c.gif_badges = v)),
+        );
+        row(
+            &g,
+            "Show video duration",
+            "",
+            &toggle(c.durations, self.set(|c, v| c.durations = v)),
+        );
+        row(
+            &g,
+            "Show filenames",
+            "",
+            &toggle(c.filenames, self.set(|c, v| c.filenames = v)),
+        );
+        row(
+            &g,
+            "Show tag counts",
+            "",
+            &toggle(c.tag_counts, self.set(|c, v| c.tag_counts = v)),
+        );
+
+        side.append(&label("Live preview", &["section-title"]));
+        let preview = vbox(0);
+        preview.add_css_class("side-card");
+        preview.append(&self.live_preview());
+        side.append(&preview);
+        side.append(&label("Accent color", &["section-title"]));
+        let colors = hbox(12);
+        for (i, color) in ACCENTS.iter().enumerate() {
+            let b = gtk::Button::new();
+            b.add_css_class("swatch");
+            let name = ["Orange", "Yellow", "Green", "Blue", "Purple", "Pink"][i];
+            b.set_tooltip_text(Some(name));
+            b.update_property(&[gtk::accessible::Property::Label(name)]);
+            let css = gtk::CssProvider::new();
+            css.load_from_string(&format!("button {{background:{color};}}"));
+            #[allow(deprecated)]
+            b.style_context()
+                .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_USER);
+            if i as u32 == c.accent {
+                b.set_child(Some(&icon("check")));
+            }
+            let s = self.clone();
+            b.connect_clicked(move |_| {
+                s.configure(|c| c.accent = i as u32);
+                s.show_preferences(0);
+            });
+            colors.append(&b);
+        }
+        side.append(&colors);
+        page
+    }
+
+    fn storage(&self) -> gtk::ScrolledWindow {
+        let c = self.settings.borrow().clone();
+        let root = self.root.borrow().clone();
+        let (page, main, side) = columns();
+        let g = card(&main, "Library");
+        let open = gtk::Button::with_label("Choose folder…");
+        let s = self.clone();
+        open.connect_clicked(move |_| s.choose_stash());
+        let place = root
+            .as_ref()
+            .map_or("No stash open".into(), |r| r.display().to_string());
+        row(&g, "Stash folder", &place, &open);
+        row(
+            &g,
+            "Reopen at startup",
+            "",
+            &toggle(c.reopen, self.set(|c, v| c.reopen = v)),
+        );
+        row(
+            &g,
+            "Download quality",
+            "Samples are used only where the provider supplies a checksum.",
+            &choice(
+                &["Original", "Sample if available"],
+                c.files.sample as u32,
+                self.set(|c, v| c.files.sample = v == 1),
+            ),
+        );
+        row(
+            &g,
+            "Duplicate files",
+            "",
+            &label("Reuse verified copy", &["subtle"]),
+        );
+
+        let g = card(&main, "File organization");
+        const LAYOUTS: [&str; 4] = ["", "{artist}/", "{year}/{month}/", "{year}/{artist}/"];
+        const NAMES: [&str; 4] = [
+            "{id} - {artist}",
+            "{id}",
+            "{artist} - {id}",
+            "{id} - {artist} - {tags}",
+        ];
+        let template = if c.files.template.is_empty() {
+            "{id} - {artist}.{ext}"
+        } else {
+            &c.files.template
+        };
+        let (layout, name) = template
+            .rfind('/')
+            .map_or(("", template), |i| template.split_at(i + 1));
+        let name = name.trim_end_matches(".{ext}");
+        let layout_at = LAYOUTS.iter().position(|l| *l == layout);
+        let name_at = NAMES.iter().position(|n| *n == name);
+        let custom = gtk::Entry::builder().text(template).width_chars(28).build();
+        let example = label("", &["subtle"]);
+        example.set_wrap(true);
+        example.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        let folders = choice(
+            &[
+                "Flat",
+                "By artist",
+                "By date",
+                "By year and artist",
+                "Custom",
+            ],
+            layout_at.unwrap_or(4) as u32,
+            |_| {},
+        );
+        let names = choice(
+            &[
+                "{id} - {artist}",
+                "{id}",
+                "{artist} - {id}",
+                "{id} - {artist} - {tags}",
+                "Custom",
+            ],
+            name_at.unwrap_or(4) as u32,
+            |_| {},
+        );
+        for d in [&folders, &names] {
+            let (f, n, entry) = (folders.clone(), names.clone(), custom.clone());
+            d.connect_selected_notify(move |_| {
+                if let (Some(l), Some(n)) = (
+                    LAYOUTS.get(f.selected() as usize),
+                    NAMES.get(n.selected() as usize),
+                ) {
+                    entry.set_text(&format!("{l}{n}.{{ext}}"));
+                }
+            });
+        }
+        row(&g, "Folder layout", "", &folders);
+        row(&g, "Filename template", "", &names);
+        row(
+            &g,
+            "Custom template",
+            "{id} {artist} {tags} {year} {month} {ext}",
+            &custom,
+        );
+        row(
+            &g,
+            "Missing artist",
+            "",
+            &label("unknown_artist", &["subtle"]),
+        );
+        row(
+            &g,
+            "Metadata",
+            "The database is always searchable. JSON files are extra copies.",
+            &choice(
+                &[
+                    "Database only",
+                    "JSON beside file",
+                    "JSON in metadata folder",
+                ],
+                match c.files.sidecar {
+                    Sidecar::Off => 0,
+                    Sidecar::Beside => 1,
+                    Sidecar::Folder => 2,
+                },
+                self.set(|c, v| {
+                    c.files.sidecar = [Sidecar::Off, Sidecar::Beside, Sidecar::Folder][v as usize]
+                }),
+            ),
+        );
+        row(
+            &g,
+            "Keep original files unchanged",
+            "Downloads are verified and never overwritten.",
+            &label("Always", &["subtle"]),
+        );
+
+        side.append(&label("File preview", &["section-title"]));
+        let preview = vbox(6);
+        preview.add_css_class("side-card");
+        preview.append(&label("Example download", &["setting-title"]));
+        preview.append(&example);
+        side.append(&preview);
+        let s = self.clone();
+        let show = move |entry: &gtk::Entry| {
+            let template = entry.text().to_string();
+            match crate::library::sync::example(&template) {
+                Ok(path) => {
+                    entry.remove_css_class("error");
+                    example.set_label(&path);
+                    s.configure(|c| c.files.template = template);
+                }
+                Err(e) => {
+                    entry.add_css_class("error");
+                    example.set_label(&e.to_string());
                 }
             }
         };
-        for row in [
-            &self.ram,
-            &self.viewer,
-            &self.disk,
-            &self.rows,
-            &self.neighbors,
-            &self.delay,
-            &self.workers,
-        ] {
-            let changed = custom.clone();
-            row.connect_value_notify(move |_| changed());
+        show(&custom);
+        custom.connect_changed(show);
+
+        side.append(&label("Existing files", &["section-title"]));
+        let text = label(
+            "New rules apply to future downloads. Review changes before moving files.",
+            &["subtle"],
+        );
+        text.set_wrap(true);
+        side.append(&text);
+        let moves = gtk::Button::with_label("Preview changes…");
+        moves.set_halign(gtk::Align::Start);
+        moves.set_sensitive(root.is_some());
+        let s = self.clone();
+        moves.connect_clicked(move |_| s.preview_moves());
+        side.append(&moves);
+        side.append(&label("Backup", &["section-title"]));
+        let text = label(
+            "Saves tags, notes, collections, history and settings for this stash. Media files and API keys are not included.",
+            &["subtle"],
+        );
+        text.set_wrap(true);
+        side.append(&text);
+        let buttons = hbox(8);
+        for restore in [false, true] {
+            let b = gtk::Button::with_label(if restore { "Restore…" } else { "Back up…" });
+            b.set_sensitive(root.is_some());
+            let s = self.clone();
+            b.connect_clicked(move |_| {
+                if restore {
+                    s.restore_backup()
+                } else {
+                    s.save_backup()
+                }
+            });
+            buttons.append(&b);
         }
-        for row in [
-            &self.hover,
-            &self.hardware,
-            &self.adaptive,
-            &self.progressive,
-            &self.idle,
-        ] {
-            let changed = custom.clone();
-            row.connect_active_notify(move |_| changed());
+        side.append(&buttons);
+        page
+    }
+
+    fn playback(&self) -> gtk::ScrolledWindow {
+        let c = self.settings.borrow().clone();
+        let (page, main, side) = columns();
+        side.set_visible(false);
+        let g = card(&main, "Viewer and playback");
+        row(
+            &g,
+            "Muted hover previews",
+            "Reduced motion also turns these off.",
+            &toggle(c.hover, self.set(|c, v| c.hover = v)),
+        );
+        row(
+            &g,
+            "Hover delay (ms)",
+            "",
+            &number(
+                c.hover_ms as f64,
+                100.,
+                3000.,
+                50.,
+                self.set(|c, v| c.hover_ms = v as u64),
+            ),
+        );
+        row(
+            &g,
+            "Prefer hardware decoding",
+            "Falls back to software when unavailable.",
+            &toggle(c.hardware, self.set(|c, v| c.hardware = v)),
+        );
+        row(
+            &g,
+            "Neighbor images",
+            "Decoded ahead in the viewer.",
+            &number(
+                c.neighbors as f64,
+                0.,
+                12.,
+                1.,
+                self.set(|c, v| c.neighbors = v as usize),
+            ),
+        );
+        page
+    }
+
+    fn performance(&self) -> gtk::ScrolledWindow {
+        let c = self.settings.borrow().clone();
+        let (page, main, side) = columns();
+        let g = card(&main, "Profile");
+        let selected = (0..3).find(|&i| c == c.with_profile(i)).unwrap_or(3);
+        let s = self.clone();
+        row(
+            &g,
+            "Profile",
+            "Budgets are ceilings and are never reserved in advance.",
+            &choice(
+                &["Power saver", "Balanced", "Performance", "Custom"],
+                selected,
+                move |v| {
+                    if v < 3 {
+                        s.configure(|c| *c = c.with_profile(v));
+                        s.show_preferences(3);
+                    }
+                },
+            ),
+        );
+        let g = card(&main, "Cache limits");
+        row(
+            &g,
+            "Thumbnail RAM (MiB)",
+            "",
+            &number(
+                (c.ram / MIB) as f64,
+                0.,
+                2048.,
+                32.,
+                self.set(|c, v| c.ram = v as usize * MIB),
+            ),
+        );
+        row(
+            &g,
+            "Viewer RAM (MiB)",
+            "",
+            &number(
+                (c.viewer_ram / MIB) as f64,
+                0.,
+                3072.,
+                64.,
+                self.set(|c, v| c.viewer_ram = v as usize * MIB),
+            ),
+        );
+        row(
+            &g,
+            "Disk (GiB)",
+            "",
+            &number(
+                (c.disk / GIB) as f64,
+                0.,
+                256.,
+                1.,
+                self.set(|c, v| c.disk = v as u64 * GIB),
+            ),
+        );
+        row(
+            &g,
+            "Adapt to available memory",
+            "",
+            &toggle(c.adaptive, self.set(|c, v| c.adaptive = v)),
+        );
+        let g = card(&main, "Loading");
+        row(
+            &g,
+            "Progressive previews",
+            "",
+            &toggle(c.progressive, self.set(|c, v| c.progressive = v)),
+        );
+        row(
+            &g,
+            "Generate previews when idle",
+            "",
+            &toggle(c.idle, self.set(|c, v| c.idle = v)),
+        );
+        row(
+            &g,
+            "Decode workers",
+            "",
+            &number(
+                c.workers as f64,
+                1.,
+                8.,
+                1.,
+                self.set(|c, v| c.workers = v as usize),
+            ),
+        );
+        row(
+            &g,
+            "Buffered rows",
+            "",
+            &number(
+                c.rows as f64,
+                0.,
+                16.,
+                1.,
+                self.set(|c, v| c.rows = v as usize),
+            ),
+        );
+        side.append(&label("Thumbnail cache", &["section-title"]));
+        let usage = vbox(10);
+        usage.add_css_class("side-card");
+        let (ram, disk) = self.pool.usage();
+        usage.append(&label(
+            &format!("{} in memory\n{} on disk", bytes(ram as u64), bytes(disk)),
+            &[],
+        ));
+        let note = label("Clearing never removes originals or metadata.", &["subtle"]);
+        note.set_wrap(true);
+        usage.append(&note);
+        let buttons = hbox(8);
+        for (text, rebuild) in [("Clear cache", false), ("Rebuild previews", true)] {
+            let b = gtk::Button::with_label(text);
+            let s = self.clone();
+            b.connect_clicked(move |_| Pool::clear(&s.pool, rebuild));
+            buttons.append(&b);
         }
+        usage.append(&buttons);
+        side.append(&usage);
+        page
+    }
+
+    fn privacy(&self) -> gtk::ScrolledWindow {
+        let c = self.settings.borrow().clone();
+        let (page, main, side) = columns();
+        side.set_visible(false);
+        let g = card(&main, "On screen");
+        row(
+            &g,
+            "Blur thumbnails",
+            "Ratings are known for downloaded posts only.",
+            &choice(
+                &["Never", "Questionable and explicit", "Everything"],
+                c.blur,
+                self.set(|c, v| c.blur = v),
+            ),
+        );
+        row(
+            &g,
+            "Hide media when unfocused",
+            "Blurs every preview while another window is active.",
+            &toggle(c.hide_unfocused, self.set(|c, v| c.hide_unfocused = v)),
+        );
+        let g = card(&main, "On this device");
+        row(
+            &g,
+            "Keep thumbnails on disk",
+            "Turning this off deletes the saved thumbnails.",
+            &toggle(c.disk_cache, self.set(|c, v| c.disk_cache = v)),
+        );
+        row(
+            &g,
+            "API keys",
+            "Stored only in the system keyring. Never in backups or logs.",
+            &label("System keyring", &["subtle"]),
+        );
+        row(
+            &g,
+            "Telemetry",
+            "DragonStash collects none.",
+            &label("None", &["subtle"]),
+        );
+        page
+    }
+
+    fn save_backup(&self) {
+        let Some(root) = self.root.borrow().clone() else {
+            return;
+        };
+        let s = self.clone();
+        gtk::FileDialog::builder()
+            .title("Save backup")
+            .initial_name("dragonstash-backup.sqlite")
+            .build()
+            .save(
+                Some(&self.get::<adw::ApplicationWindow>("window")),
+                gio::Cancellable::NONE,
+                move |file| {
+                    let Some(dest) = file.ok().and_then(|f| f.path()) else {
+                        return;
+                    };
+                    glib::spawn_future_local(async move {
+                        let shown = dest.display().to_string();
+                        match engine::with(root, async move |db| db.backup(&dest).await).await {
+                            Ok(()) => s.notice(&format!("Backup saved to {shown}")),
+                            Err(e) => s.notice(&e),
+                        }
+                    });
+                },
+            );
+    }
+    fn restore_backup(&self) {
+        let Some(root) = self.root.borrow().clone() else {
+            return;
+        };
+        let s = self.clone();
+        gtk::FileDialog::builder().title("Choose a backup").build().open(
+            Some(&self.get::<adw::ApplicationWindow>("window")),
+            gio::Cancellable::NONE,
+            move |file| {
+                let Some(source) = file.ok().and_then(|f| f.path()) else { return };
+                let window = s.get::<adw::ApplicationWindow>("window");
+                confirm(&window, "Restore this backup?",
+                    "It replaces the tags, notes, collections and history of the open stash. Media files stay as they are and the current index is kept next to the restored one.",
+                    "Restore", move || {
+                        if !s.exclusive() { return; }
+                        let (s, root, source) = (s.clone(), root.clone(), source.clone());
+                        s.busy(true);
+                        glib::spawn_future_local(async move {
+                            let target = root.clone();
+                            let result = gio::spawn_blocking(move || {
+                                tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                                    .block_on(crate::library::organize::restore(&target, &source))
+                            }).await;
+                            s.busy(false);
+                            match result {
+                                Ok(Ok(previous)) => {
+                                    s.notice(&format!("Restored. Previous index kept at {}", previous.display()));
+                                    s.load(root, vec![]);
+                                }
+                                Ok(Err(e)) => s.notice(&format!("{e:#}")),
+                                Err(_) => s.notice("Restore stopped unexpectedly"),
+                            }
+                        });
+                    });
+            });
+    }
+    fn preview_moves(&self) {
+        let Some(root) = self.root.borrow().clone() else {
+            return;
+        };
+        let rules = self.settings.borrow().files.clone();
+        let s = self.clone();
+        glib::spawn_future_local(async move {
+            let plan =
+                engine::with(root.clone(), async move |db| db.plan_moves(&rules).await).await;
+            let (plan, skipped) = match plan {
+                Ok(plan) => plan,
+                Err(e) => return s.notice(&e),
+            };
+            let window = s.get::<adw::ApplicationWindow>("window");
+            let mut text = plan
+                .iter()
+                .take(8)
+                .map(|m| format!("{}\n    → {}", m.from, m.to))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if plan.len() > 8 {
+                text.push_str(&format!("\n… and {} more", plan.len() - 8));
+            }
+            if skipped > 0 {
+                text.push_str(&format!(
+                    "\n\n{skipped} skipped because the file is missing or the new name is taken."
+                ));
+            }
+            if plan.is_empty() {
+                let d = adw::AlertDialog::new(
+                    Some("Nothing to move"),
+                    Some(if text.is_empty() {
+                        "Downloaded files already follow the current rules."
+                    } else {
+                        text.trim()
+                    }),
+                );
+                d.add_response("ok", "Close");
+                return d.present(Some(&window));
+            }
+            let a = s.clone();
+            confirm(
+                &window,
+                &format!("Move {} files?", thousands(plan.len())),
+                &text,
+                "Move files",
+                move || {
+                    if !a.exclusive() {
+                        return;
+                    }
+                    let (s, plan, root) = (a.clone(), plan.clone(), root.clone());
+                    s.busy(true);
+                    glib::spawn_future_local(async move {
+                        let stop = Default::default();
+                        let result = engine::with(root.clone(), async move |db| {
+                            db.apply_moves(&plan, &stop).await
+                        })
+                        .await;
+                        s.busy(false);
+                        s.notice(
+                            &result.map_or_else(|e| e, |n| format!("Moved {} files", thousands(n))),
+                        );
+                        s.load(root, vec![]);
+                    });
+                },
+            );
+        });
     }
 }
 
-pub fn show(
-    parent: &adw::ApplicationWindow,
-    settings: Settings,
-    usage: (usize, u64),
-    apply: impl Fn(Settings) + 'static,
-    clear: impl Fn(bool) + 'static,
-) {
-    let dialog = adw::PreferencesDialog::new();
-    dialog.set_title("Preferences");
-    let performance = adw::PreferencesPage::builder()
-        .title("Performance")
-        .icon_name("preferences-system-symbolic")
-        .build();
-    let playback = adw::PreferencesPage::builder()
-        .title("Playback")
-        .icon_name("media-playback-start-symbolic")
-        .build();
-    dialog.add(&performance);
-    dialog.add(&playback);
-    let profiles = group(&performance, "");
-    let limits = group(&performance, "Cache limits");
-    limits.set_description(Some("Set a limit to zero to disable that cache. The viewer still reserves room for the current image."));
-    let jobs = group(&performance, "Loading");
-    let video = group(&playback, "Viewer and playback");
-    video.set_description(Some(
-        "Hover previews are muted. Reduced motion disables hover playback.",
-    ));
-    let controls = Controls {
-        ram: spin(&limits, "Thumbnail RAM (MiB)", 0, 2048, 32),
-        viewer: spin(&limits, "Viewer RAM (MiB)", 0, 3072, 64),
-        disk: spin(&limits, "Disk (GiB)", 0, 256, 1),
-        adaptive: switch(&limits, "Adapt to available memory"),
-        progressive: switch(&jobs, "Progressive previews"),
-        idle: switch(&jobs, "Generate previews when idle"),
-        workers: spin(&jobs, "Decode workers", 1, 8, 1),
-        rows: spin(&jobs, "Buffered rows", 0, 16, 1),
-        neighbors: spin(&video, "Neighbor images", 0, 12, 1),
-        hardware: switch(&video, "Prefer hardware decoding"),
-        hover: switch(&video, "Muted hover previews"),
-        delay: spin(&video, "Hover delay (ms)", 100, 3000, 50),
-    };
-    controls
-        .hardware
-        .set_subtitle("Fall back to software when unavailable");
-    controls
-        .hover
-        .bind_property("active", &controls.delay, "sensitive")
-        .sync_create()
-        .build();
-    controls.set(&settings);
-    controls.profile_selector(&profiles);
-    let cache = group(&performance, "Thumbnail cache");
-    cache.set_description(Some(&format!("At opening, {:.1} MiB in RAM and {:.1} MiB on disk. Actions run immediately and preserve originals.",usage.0 as f64/MIB as f64,usage.1 as f64/MIB as f64)));
-    let clear = Rc::new(clear);
-    for (label, rebuild) in [("Clear cache", false), ("Rebuild previews", true)] {
-        let button = gtk::Button::with_label(label);
-        let action = clear.clone();
-        button.connect_clicked(move |_| action(rebuild));
-        cache.add(&button);
+fn shortcuts() -> gtk::ScrolledWindow {
+    let (page, main, side) = columns();
+    side.set_visible(false);
+    for (title, keys) in [
+        (
+            "Explorer",
+            &[
+                ("Search", "Ctrl F"),
+                ("Open the viewer", "Enter"),
+                ("Select several", "Ctrl or Shift click"),
+                ("Select everything shown", "Ctrl A"),
+                ("Import files", "Ctrl I"),
+                ("Open a stash", "Ctrl O"),
+                ("Refresh", "F5"),
+                ("Library sidebar", "F9"),
+                ("Inspector", "F10"),
+                ("Preferences", "Ctrl ,"),
+            ][..],
+        ),
+        (
+            "Viewer",
+            &[
+                ("Previous and next", "← →"),
+                ("Play or pause", "Space"),
+                ("Fit", "0"),
+                ("Actual size", "1"),
+                ("Zoom", "+ −"),
+                ("Fullscreen", "F11"),
+                ("Return to the grid", "Esc"),
+            ][..],
+        ),
+    ] {
+        let g = card(&main, title);
+        for (name, key) in keys {
+            row(&g, name, "", &label(key, &["mono", "subtle"]));
+        }
     }
-
-    // One modal save at a time. Leave the dialog open for retry on write failure.
-    dialog.set_can_close(false);
-    let apply = Rc::new(apply);
-    dialog.connect_close_attempt(move |dialog| {
-        if !dialog.is_sensitive() {
-            return;
-        }
-        let current = controls.get();
-        if settings == current {
-            dialog.force_close();
-            return;
-        }
-        dialog.set_sensitive(false);
-        let dialog = dialog.clone();
-        let apply = apply.clone();
-        glib::spawn_future_local(async move {
-            let pending = current.clone();
-            let saved = gio::spawn_blocking(move || save(&path(), &pending)).await;
-            dialog.set_sensitive(true);
-            if matches!(saved, Ok(Ok(()))) {
-                apply(current);
-                dialog.force_close();
-            } else {
-                let toast = adw::Toast::new("Save failed. Close to retry.");
-                toast.set_button_label(Some("Discard"));
-                let weak = dialog.downgrade();
-                toast.connect_button_clicked(move |_| {
-                    if let Some(dialog) = weak.upgrade() {
-                        dialog.force_close();
-                    }
-                });
-                dialog.add_toast(toast);
-            }
-        });
-    });
-    dialog.present(Some(parent));
+    page
 }
 
 #[cfg(test)]
@@ -336,6 +1077,14 @@ mod tests {
             );
         }
         assert_eq!(Settings::default(), Settings::profile(1));
+        let custom = Settings {
+            accent: 3,
+            tile: 120,
+            ..Settings::default()
+        };
+        let saver = custom.with_profile(0);
+        assert_eq!((saver.accent, saver.tile, saver.ram), (3, 120, 128 * MIB));
+        assert!(!custom.css(true).contains("px,"));
     }
 
     #[test]

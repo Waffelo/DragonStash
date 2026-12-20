@@ -39,7 +39,6 @@ impl Ticket {
 }
 
 pub enum Response {
-    Loaded(Settings),
     Ready {
         tickets: Vec<Ticket>,
         job: Job,
@@ -97,20 +96,20 @@ struct Shared {
 pub struct Pool(Arc<Shared>);
 
 impl Pool {
-    pub fn start(root: PathBuf) -> (Self, async_channel::Receiver<Response>) {
+    pub fn start(root: PathBuf, settings: Settings) -> (Self, async_channel::Receiver<Response>) {
         let (tx, rx) = async_channel::bounded(12);
         let shared = Arc::new(Shared::default());
         let background = shared.clone();
         thread::spawn(move || {
-            let settings = crate::preferences::load();
-            let cache = Arc::new(Mutex::new(Cache::new(root, settings.ram, settings.disk)));
+            let cache = Arc::new(Mutex::new(Cache::new(
+                root,
+                settings.ram,
+                settings.disk_budget(),
+            )));
             {
                 let mut q = background.queue.lock().unwrap();
                 q.usage = cache.lock().unwrap().usage();
                 q.workers = worker_limit(&settings);
-            }
-            if tx.send_blocking(Response::Loaded(settings)).is_err() {
-                return;
             }
             for index in 0..8 {
                 let (shared, cache, tx) = (background.clone(), cache.clone(), tx.clone());
@@ -126,7 +125,7 @@ impl Pool {
     pub fn configure(&self, s: &Settings) {
         let mut q = self.0.queue.lock().unwrap();
         q.workers = worker_limit(s);
-        q.resize = Some((s.ram, s.disk));
+        q.resize = Some((s.ram, s.disk_budget()));
         self.0.wake.notify_all();
     }
     pub fn quiet(&self) -> bool {
