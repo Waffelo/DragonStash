@@ -93,7 +93,7 @@ async fn embed(
     stop: &AtomicBool,
     only: Option<&[i64]>,
     send: &impl Fn(Event),
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, Option<String>)> {
     send(Event::Stage("Checking tags in files".into()));
     let last = std::cell::Cell::new(std::time::Instant::now());
     db.embed(stop, only, |(n, total)| {
@@ -114,17 +114,14 @@ async fn run(
 ) -> Result<bool> {
     let db = library::open(root).await?;
     if let Task::Embed(only) = &task {
-        let (written, skipped) = embed(&db, stop, only.as_deref(), send).await?;
+        let (written, skipped, reason) = embed(&db, stop, only.as_deref(), send).await?;
         let files = |n: usize| match n {
             1 => "1 file".to_owned(),
             n => format!("{} files", crate::widgets::thousands(n)),
         };
         let mut text = format!("Tags written into {}", files(written));
-        if skipped > 0 {
-            text += &format!(
-                ". {} skipped (missing, changed, unsupported or untagged)",
-                files(skipped)
-            );
+        if let Some(reason) = reason {
+            text = format!("{skipped} skipped: {reason} · {written} written");
         }
         send(Event::Note(text));
         return Ok(written > 0);
@@ -199,11 +196,11 @@ async fn run(
     if files.embed && !stop.load(Ordering::Relaxed) {
         let done = embed(&db, stop, None, send).await;
         match done {
-            Ok((n, skipped)) => {
+            Ok((n, skipped, reason)) => {
                 changed |= n > 0;
-                if skipped > 0 {
+                if let Some(reason) = reason {
                     send(Event::Note(format!(
-                        "Metadata skipped for {skipped} file(s)"
+                        "Metadata: {skipped} skipped · {reason}"
                     )));
                 }
             }

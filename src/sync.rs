@@ -718,7 +718,7 @@ impl Library {
         stop: &AtomicBool,
         only: Option<&[i64]>,
         report: impl Fn((usize, usize)),
-    ) -> Result<(usize, usize)> {
+    ) -> Result<(usize, usize, Option<String>)> {
         use sha2::{Digest, Sha256};
         type Row = (
             i64,
@@ -760,6 +760,7 @@ impl Library {
              WHERE m.id>?1 AND {filter} ORDER BY m.id LIMIT 256"
         );
         let (mut after, mut written, mut skipped) = (0, 0, 0);
+        let mut first_skip = None;
         loop {
             let rows: Vec<Row> = sqlx::query_as(&query)
                 .bind(after)
@@ -768,12 +769,12 @@ impl Library {
                 .await?;
             let Some(last) = rows.last() else {
                 report((processed, total));
-                return Ok((written, skipped));
+                return Ok((written, skipped, first_skip));
             };
             after = last.0;
             for (id, name, hash, mark, account, post, checksum, tags) in rows {
                 if stop.load(Ordering::Relaxed) {
-                    return Ok((written, skipped));
+                    return Ok((written, skipped, first_skip));
                 }
                 report((processed, total));
                 processed += 1;
@@ -799,13 +800,13 @@ impl Library {
                 self.writable()?;
                 ensure!(valid_relative(Path::new(&name)), "Invalid stored path");
                 let path = self.root.join(&name);
-                if !present(&path) || facts.tags.is_empty() {
-                    skipped += 1;
-                    continue;
-                }
-                let Some(new) = rewrite(&path, &facts, &hash)? else {
-                    skipped += 1;
-                    continue;
+                let new = match rewrite(&path, &facts, &hash)? {
+                    Rewrite::Written(hash) => hash,
+                    Rewrite::Skipped(reason) => {
+                        skipped += 1;
+                        first_skip.get_or_insert_with(|| format!("{reason} ({name})"));
+                        continue;
+                    }
                 };
                 let mut tx = self.db.begin().await?;
                 if next == mark {
@@ -974,26 +975,42 @@ fn intact(path: &Path, digest: &str, local: Option<&[u8]>, remote: bool) -> Resu
 }
 /// Replace a file in one step and return its new hash. None leaves it alone,
 /// because it was edited, is damaged, or has a format without tags.
-fn rewrite(path: &Path, facts: &crate::embed::Facts, hash: &[u8]) -> Result<Option<Vec<u8>>> {
+enum Rewrite {
+    Written(Vec<u8>),
+    Skipped(String),
+}
+
+fn rewrite(path: &Path, facts: &crate::embed::Facts, hash: &[u8]) -> Result<Rewrite> {
     const LIMIT: u64 = 128 << 20;
+    if !present(path) {
+        return Ok(Rewrite::Skipped("Missing file".into()));
+    }
+    if facts.tags.is_empty() {
+        return Ok(Rewrite::Skipped("No non-personal tags".into()));
+    }
     let mut head = vec![];
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     (&mut file).take(12).read_to_end(&mut head)?;
-    if crate::embed::kind(&head).is_none() || meta.len() > LIMIT {
-        return Ok(None);
+    if meta.len() > LIMIT {
+        return Ok(Rewrite::Skipped("Over 128 MiB".into()));
+    }
+    if crate::embed::kind(&head).is_none() {
+        return Ok(Rewrite::Skipped("Unrecognized file format".into()));
     }
     let mut data = head;
     file.take(LIMIT).read_to_end(&mut data)?;
     if fingerprint(path)? != hash {
         // A crash after the last replacement leaves only the index behind.
-        return facts
-            .written_in(&data)
-            .then(|| fingerprint(path))
-            .transpose();
+        return Ok(if facts.written_in(&data) {
+            Rewrite::Written(fingerprint(path)?)
+        } else {
+            Rewrite::Skipped("File changed outside DragonStash".into())
+        });
     }
-    let Ok(new) = facts.write(&data) else {
-        return Ok(None);
+    let new = match facts.write(&data) {
+        Ok(data) => data,
+        Err(e) => return Ok(Rewrite::Skipped(format!("{e:#}"))),
     };
     let mut tmp = part(path.parent().context("Invalid output path")?)?;
     tmp.write_all(&new)?;
@@ -1003,7 +1020,7 @@ fn rewrite(path: &Path, facts: &crate::embed::Facts, hash: &[u8]) -> Result<Opti
     out.sync_all()?;
     let hash = fingerprint(tmp.path())?;
     tmp.persist(path)?;
-    Ok(Some(hash))
+    Ok(Rewrite::Written(hash))
 }
 
 fn transfer_state(result: &Result<()>, stop: &AtomicBool) -> &'static str {
@@ -1477,6 +1494,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn videos_receive_tags_during_transfer() -> Result<()> {
+        for ext in ["mp4", "webm"] {
+            let (_source, mut p) = fixture()?;
+            let name = format!("movie.{ext}");
+            let path = p.root.join(&name);
+            let result = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=0.2"])
+                .arg(&path)
+                .status();
+            if result
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(());
+            }
+            assert!(result?.success());
+            p.data.posts[0].original = Asset {
+                name,
+                size: path.metadata()?.len(),
+                checksum: hex_digest(&path, false)?,
+            };
+            let dir = tempfile::tempdir()?;
+            let db = super::super::open(dir.path()).await?;
+            let stop = AtomicBool::new(false);
+            let opts = Options {
+                embed: true,
+                ..Options::default()
+            };
+            db.reconcile(&p, &opts, &stop).await?;
+            db.transfer(&p, &opts, &stop, |_| {}).await?;
+            let row = db.list().await?.remove(0);
+            let target = dir.path().join(row.path);
+            let found = crate::embed::read(&fs::read(&target)?)?.context("missing video XMP")?;
+            assert!(found.keywords.iter().any(|tag| tag == "sky"));
+            db.repair(&p, &stop).await?;
+            assert!(db.queue("queued", 9).await?.is_empty());
+            File::options()
+                .write(true)
+                .open(&target)?
+                .set_len((128 << 20) + 1)?;
+            let (written, skipped, reason) = db.embed(&stop, Some(&[row.id]), |_| {}).await?;
+            assert_eq!((written, skipped), (0, 1));
+            assert!(reason.unwrap().contains("128 MiB"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn embedded_tags_follow_changes_and_pass_verification() -> Result<()> {
         let (_source, mut p) = fixture()?;
         let file = p.root.join("one.png");
@@ -1566,7 +1631,7 @@ mod tests {
         };
         let one = [find().await?.id];
         for _ in 0..2 {
-            assert_eq!(db.embed(&stop, Some(&one), |_| {}).await?, (1, 0));
+            assert_eq!(db.embed(&stop, Some(&one), |_| {}).await?, (1, 0, None));
             let found = crate::embed::read(&fs::read(&own)?)?.unwrap();
             assert_eq!(found.program.as_deref(), Some("DragonStash"));
             assert_eq!(found.tags, [("general".to_owned(), "mine".to_owned())]);
