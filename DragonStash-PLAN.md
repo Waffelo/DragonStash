@@ -109,3 +109,8 @@ Keep entries under 10 lines. Older entries live in docs/progress-archive.md.
 - Verified with the commands in AGENTS.md: fmt, clippy, 48 unit tests, Meson build and the window test in an invisible KWin session at 1200 × 820, 1x and 2x scale.
 - Release benchmark, generated PNGs hard-linked on local storage, 16 threads, 31 GiB RAM, virtual display. 10k files: first preview 0.11 s, loaded 0.42 s, queries 7 to 30 ms, 169 MiB. 100k files: first preview 0.10 s, loaded 3.6 s, queries 32 to 43 ms median of seven (target 150), sort 52 ms, 344 MiB. Both: frames 16.7 ms p50, p95 and max, idle CPU 0.2%.
 - M6 stays open for the release checks listed in HANDOFF.md.
+
+### 2026-12-20 — Large media
+
+- Stills up to 128 MP now get previews (before: 32 MP, WebP 16 MP). Those over 32 MP decode one at a time to bound memory.
+- Release build, local storage, generated files, median of five at 256 / 2048 px: JPEG 48 MP 22 / 95 ms, PNG 48 MP 0.92 / 0.95 s, WebP 12 MP 0.34 / 0.43 s (was 1.18 s at 2048), WebP 48 MP 0.98 / 1.09 s, 4K WebM 0.21 / 0.23 s, 10 min 1080p MP4 90 / 112 ms. App process peak 196 MiB, without the ffmpeg child.

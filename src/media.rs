@@ -10,7 +10,7 @@ use std::{
     io::{Read, Seek},
     path::Path,
     process::{Command, Stdio},
-    sync::OnceLock,
+    sync::{Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -37,6 +37,18 @@ pub fn is_video(path: &Path) -> bool {
         })
 }
 
+/// Enough for nearly every still. Uses up to 512 MiB while decoding.
+const STILL_PIXELS: i64 = 128_000_000;
+const VIDEO_PIXELS: i64 = 16_000_000;
+
+/// Very large stills decode one at a time, so memory stays bounded however
+/// many workers run.
+fn turn(width: i32, height: i32) -> Option<MutexGuard<'static, ()>> {
+    static LARGE: Mutex<()> = Mutex::new(());
+    (i64::from(width) * i64::from(height) > 32_000_000)
+        .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn dimensions(width: i32, height: i32, max_pixels: i64) -> Result<()> {
     ensure!(
         (1..=32768).contains(&width)
@@ -56,6 +68,7 @@ pub fn size(path: &Path) -> Option<(i32, i32)> {
     run(
         "ffprobe",
         path,
+        STILL_PIXELS,
         &[
             "-select_streams",
             "v:0",
@@ -88,10 +101,10 @@ pub fn decode(path: &Path, size: i32) -> Result<Preview> {
         || matches!(&magic[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide");
     let (pixels, badge) = if (webp || iso_still) && have_tools() {
         // Many Linux hosts ship neither a WebP nor an AVIF Pixbuf loader.
-        (poster(path, size)?.0, None)
+        (poster(path, size, STILL_PIXELS)?.0, None)
     } else if movie {
         if have_tools() {
-            poster(path, size)?
+            poster(path, size, VIDEO_PIXELS)?
         } else {
             gst_poster(path, size)?
         }
@@ -108,7 +121,8 @@ pub fn decode(path: &Path, size: i32) -> Result<Preview> {
             ),
             "Unsupported image format"
         );
-        dimensions(w, h, 32_000_000)?;
+        dimensions(w, h, STILL_PIXELS)?;
+        let _turn = turn(w, h);
         let edge = size.min(w.max(h));
         let image = Pixbuf::from_file_at_scale(path, edge, edge, true)?
             .apply_embedded_orientation()
@@ -131,8 +145,12 @@ pub fn decode(path: &Path, size: i32) -> Result<Preview> {
 
 // Allow local containers only. Never let a playlist trigger network access.
 // Use an unnamed file so even a full output pipe cannot block the timeout.
-fn run(tool: &str, path: &Path, args: &[&str]) -> Result<File> {
+fn run(tool: &str, path: &Path, limit: i64, args: &[&str]) -> Result<File> {
     let mut output = tempfile::tempfile()?;
+    // Four bytes per pixel plus padding, and never below 128 MiB.
+    let memory = (limit * 4 + (64 << 20)).to_string();
+    let pixels = limit.to_string();
+    let seconds = if limit > VIDEO_PIXELS { 20 } else { 8 };
     let mut child = Command::new(tool)
         .args([
             "-v",
@@ -140,9 +158,9 @@ fn run(tool: &str, path: &Path, args: &[&str]) -> Result<File> {
             "-threads",
             "1",
             "-max_alloc",
-            "134217728",
+            &memory,
             "-max_pixels",
-            "16000000",
+            &pixels,
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
@@ -163,7 +181,7 @@ fn run(tool: &str, path: &Path, args: &[&str]) -> Result<File> {
             output.rewind()?;
             return Ok(output);
         }
-        if start.elapsed() >= Duration::from_secs(8) {
+        if start.elapsed() >= Duration::from_secs(seconds) {
             let _ = child.kill();
             let _ = child.wait();
             bail!("{tool} timed out");
@@ -264,11 +282,12 @@ fn gst_poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
     result
 }
 
-fn poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
+fn poster(path: &Path, size: i32, limit: i64) -> Result<(Pixbuf, Option<String>)> {
     let mut metadata = String::new();
     run(
         "ffprobe",
         path,
+        limit,
         &[
             "-select_streams",
             "v:0",
@@ -283,7 +302,8 @@ fn poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
     let value = |key| metadata.lines().find_map(|s| s.strip_prefix(key));
     let width: i32 = value("width=").context("No video width")?.parse()?;
     let height: i32 = value("height=").context("No video height")?.parse()?;
-    dimensions(width, height, 16_000_000)?;
+    dimensions(width, height, limit)?;
+    let _turn = turn(width, height);
     let duration = value("duration=")
         .and_then(|s| s.parse().ok())
         .unwrap_or_default();
@@ -292,6 +312,7 @@ fn poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
     let frame = run(
         "ffmpeg",
         path,
+        limit,
         &[
             "-map",
             "0:v:0",
@@ -305,6 +326,9 @@ fn poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
             "image2pipe",
             "-c:v",
             "png",
+            // Read back at once, so compressing only costs time.
+            "-compression_level",
+            "0",
             "pipe:1",
         ],
     )?;
@@ -335,6 +359,18 @@ mod tests {
     }
 
     #[test]
+    fn large_still_gets_a_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("large.jpg");
+        let source = Pixbuf::new(Colorspace::Rgb, false, 8, 8000, 6000).unwrap();
+        source.fill(0x123456ff);
+        source.savev(&path, "jpeg", &[])?;
+        let preview = decode(&path, 64)?;
+        assert_eq!((preview.width, preview.height), (64, 48));
+        Ok(())
+    }
+
+    #[test]
     fn rotates_jpeg_from_exif() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("portrait.jpg");
@@ -352,8 +388,8 @@ mod tests {
 
     #[test]
     fn limits_and_badges() {
-        assert!(dimensions(i32::MAX, i32::MAX, 32_000_000).is_err());
-        assert!(dimensions(8000, 8000, 32_000_000).is_err());
+        assert!(dimensions(i32::MAX, i32::MAX, STILL_PIXELS).is_err());
+        assert!(dimensions(12000, 12000, STILL_PIXELS).is_err());
         assert_eq!(duration_badge(61.2), "1:01");
         assert_eq!(duration_badge(f64::NAN), "▶");
     }
@@ -396,6 +432,6 @@ mod tests {
 #[test]
 fn unavailable_decoder_is_recoverable() {
     let f = tempfile::NamedTempFile::new().unwrap();
-    assert!(run("dragonstash-missing-decoder", f.path(), &[]).is_err());
+    assert!(run("dragonstash-missing-decoder", f.path(), VIDEO_PIXELS, &[]).is_err());
     assert!(decode(f.path(), 512).is_err());
 }

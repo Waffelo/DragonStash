@@ -399,3 +399,39 @@ fn large_library() {
     println!("idle cpu {used:.1}%\nmemory {} MiB", memory());
     s.get::<adw::ApplicationWindow>("window").close();
 }
+
+/// Preview cost of each file in a folder. Run alone, in a release build:
+/// DRAGONSTASH_MEDIA=/folder cargo test --release --locked media_costs -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark, requires a folder of media"]
+fn media_costs() {
+    let dir = std::env::var_os("DRAGONSTASH_MEDIA").expect("Set DRAGONSTASH_MEDIA");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        for edge in [256, 2048] {
+            let mut times = vec![];
+            let mut result = String::new();
+            for _ in 0..5 {
+                let at = Instant::now();
+                result = match crate::media::decode(&path, edge) {
+                    Ok(p) => format!("{}x{}", p.width, p.height),
+                    Err(e) => format!("FAILED {e:#}"),
+                };
+                times.push(at.elapsed().as_millis());
+            }
+            times.sort_unstable();
+            println!(
+                "cost {name} @{edge}: median {} ms, worst {} ms, {result}",
+                times[2], times[4]
+            );
+        }
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let peak = status.lines().find(|l| l.starts_with("VmHWM")).unwrap();
+    println!("cost {peak}");
+}
