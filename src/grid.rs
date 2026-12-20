@@ -25,9 +25,11 @@ pub struct Tiles {
     active: RefCell<Option<(PathBuf, f64)>>,
 }
 
-/// Covers a tile that has no picture: the mascot, a line of text and a bar.
+/// Covers a tile that has no picture: rising water while it downloads,
+/// otherwise the mascot and a line of text.
 struct Wait {
     frame: gtk::Overlay,
+    tank: Tank,
     cover: gtk::Box,
     path: PathBuf,
     list: bool,
@@ -43,9 +45,9 @@ impl Wait {
         self.cover.set_visible(!text.is_empty() && !self.list);
         let words: gtk::Label = self.cover.last_child().and_downcast().unwrap();
         words.set_label(text);
-        let bar: gtk::ProgressBar = words.prev_sibling().and_downcast().unwrap();
-        bar.set_visible(part.is_some());
-        bar.set_fraction(part.unwrap_or(0.).clamp(0., 1.));
+        // The water is the progress, so the picture makes room for it.
+        words.prev_sibling().unwrap().set_visible(part.is_none());
+        self.tank.fill(part);
     }
 }
 
@@ -147,9 +149,9 @@ impl Explorer {
         }
         let active = self.tiles.active.borrow();
         if let Some((_, part)) = active.as_ref().filter(|a| a.0 == w.path) {
-            w.show("", "Downloading", Some(*part));
+            w.show("", &format!("{:.0}%", part * 100.), Some(*part));
         } else if self.tiles.landed.borrow().contains(&w.path) {
-            w.show("loading", "Opening", Some(1.));
+            w.show("", "100%", Some(1.));
         } else if self.sync.running.get() && self.tiles.returning.borrow().contains(&w.path) {
             w.show("waiting", "Waiting to download", None);
         } else {
@@ -270,16 +272,14 @@ impl Explorer {
                 .css_classes(["tile-name"])
                 .build();
             o.add_overlay(&name);
+            o.add_overlay(&Tank::new());
             let cover = vbox(8);
             cover.set_halign(gtk::Align::Center);
             cover.set_valign(gtk::Align::Center);
             cover.set_can_target(false);
             cover.set_visible(false);
             cover.append(&mascot(Pose::Confused, (tile / 3).min(72)));
-            let bar = gtk::ProgressBar::new();
-            bar.set_width_request(tile * 6 / 10);
-            cover.append(&bar);
-            let words = label("", &["subtle"]);
+            let words = label("", &["wait-text"]);
             words.set_halign(gtk::Align::Center);
             cover.append(&words);
             o.add_overlay(&cover);
@@ -366,7 +366,8 @@ impl Explorer {
             b.picture.remove_css_class("fade-in");
             b.wait = Some(Wait {
                 frame: o.clone(),
-                cover: inner(&o, 5),
+                tank: inner(&o, 5),
+                cover: inner(&o, 6),
                 path: row.path.clone(),
                 list,
             });

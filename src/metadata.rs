@@ -136,7 +136,8 @@ impl Explorer {
                 l.set_selectable(true);
                 l.set_wrap(true);
                 l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                l.set_max_width_chars(44);
+                l.set_hexpand(true);
+                l.set_xalign(1.);
                 row_of(&g, name, &l);
             };
             for (name, value) in [

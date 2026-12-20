@@ -66,6 +66,106 @@ glib::wrapper! {
     pub struct Icon(ObjectSubclass<imp::Icon>) @implements gdk::Paintable, gtk::SymbolicPaintable;
 }
 
+mod water {
+    use adw::{prelude::*, subclass::prelude::*};
+    use gtk::{glib, graphene, gsk};
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    pub struct Tank {
+        pub target: Cell<f64>,
+        pub level: Cell<f64>,
+        pub phase: Cell<f64>,
+        pub last: Cell<i64>,
+        pub tick: RefCell<Option<gtk::TickCallbackId>>,
+    }
+    #[glib::object_subclass]
+    impl ObjectSubclass for Tank {
+        const NAME: &'static str = "DragonStashTank";
+        type Type = super::Tank;
+        type ParentType = gtk::Widget;
+    }
+    impl ObjectImpl for Tank {}
+    impl WidgetImpl for Tank {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let w = self.obj();
+            let (width, height) = (w.width() as f32, w.height() as f32);
+            let level = self.level.get() as f32;
+            if width < 1. || level <= 0. {
+                return;
+            }
+            // The surface is calm when the tank is empty or full.
+            let wave = (height * 0.022).min(4.) * (4. * level * (1. - level)).sqrt();
+            snapshot.push_clip(&graphene::Rect::new(0., 0., width, height));
+            for (shift, alpha) in [(0., 0.28), (2.4, 0.38)] {
+                let path = gsk::PathBuilder::new();
+                path.move_to(0., height);
+                for i in 0..=24 {
+                    let x = i as f32 / 24.;
+                    let angle = x * 9. + self.phase.get() as f32 + shift;
+                    path.line_to(x * width, height * (1. - level) + wave * angle.sin());
+                }
+                path.line_to(width, height);
+                path.close();
+                let mut color = w.color();
+                color.set_alpha(alpha);
+                snapshot.append_fill(&path.to_path(), gsk::FillRule::Winding, &color);
+            }
+            snapshot.pop();
+        }
+    }
+}
+glib::wrapper! {
+    /// Fills from the bottom like a water tank, across its whole width.
+    pub struct Tank(ObjectSubclass<water::Tank>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+impl Tank {
+    pub fn new() -> Self {
+        let w: Self = glib::Object::new();
+        w.add_css_class("tank");
+        w.set_can_target(false);
+        w.set_visible(false);
+        w
+    }
+    /// Rise to this share of the height, or disappear.
+    pub fn fill(&self, part: Option<f64>) {
+        let imp = self.imp();
+        self.set_visible(part.is_some());
+        let Some(part) = part else {
+            imp.level.set(0.);
+            if let Some(tick) = imp.tick.take() {
+                tick.remove();
+            }
+            return;
+        };
+        imp.target.set(part.clamp(0., 1.));
+        if !gtk::Settings::default().unwrap().is_gtk_enable_animations() {
+            imp.level.set(imp.target.get());
+            return self.queue_draw();
+        }
+        if imp.tick.borrow().is_none() {
+            imp.last.set(0);
+            let tick = self.add_tick_callback(|w, clock| {
+                let (imp, now) = (w.imp(), clock.frame_time());
+                let past = imp.last.replace(now);
+                let step = if past == 0 {
+                    0.
+                } else {
+                    (now - past) as f64 / 1e6
+                };
+                let gap = imp.target.get() - imp.level.get();
+                imp.level
+                    .set(imp.level.get() + gap * (1. - (-step * 7.).exp()));
+                imp.phase
+                    .set((imp.phase.get() + step * 3.) % std::f64::consts::TAU);
+                w.queue_draw();
+                glib::ControlFlow::Continue
+            });
+            imp.tick.replace(Some(tick));
+        }
+    }
+}
+
 fn shape(name: &str) -> &'static str {
     match name {
         "logo" => "M3 6l7 2 3-6 2 6 7 1-5 4 2 8-6-4-4 5-1-6-6-2 5-3z",

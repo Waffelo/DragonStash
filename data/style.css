@@ -59,7 +59,8 @@ gridview.rows .check {margin:2px;}
 .fade-in {animation:ds-appear 220ms ease-out;}
 .loading, .waiting {animation:ds-pulse 1400ms ease-in-out infinite;}
 .mascot {color:alpha(@ds_dim,0.45);}
-gridview progressbar trough, gridview progressbar progress {min-height:5px;}
+.tank {color:@ds_accent;}
+.wait-text {color:@ds_text; font-size:0.95em;}
 .tile-name {background:alpha(black,0.72); color:white; padding:2px 6px; font-size:0.85em;}
 .blurred {filter:blur(22px);}
 .hide-media picture {filter:blur(30px);}
@@ -84,6 +85,7 @@ gridview progressbar trough, gridview progressbar progress {min-height:5px;}
 .tag-other {color:@ds_dim;} .tag-contributor {color:#c9c9c9;} .tag-lore {color:#6fb59a;} .tag-meta {color:#dddddd;} .tag-invalid {color:@ds_bad;}
 .light .tag-contributor, .light .tag-meta {color:#555555;}
 .player-bar {background:alpha(black,0.72); color:white; border-radius:4px; margin:12px; padding:3px 12px 3px 5px; transition:opacity 200ms;}
+.loud {background:alpha(black,0.72); color:white; border-radius:4px; margin:0 13px 58px; padding:10px 5px;}
 .player-bar scale {padding:6px 0;}
 .avatar-frame {border-radius:3px;}
 .status progressbar trough, .status progressbar progress {min-height:4px;}

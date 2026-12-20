@@ -337,8 +337,8 @@ fn explorer_smoke() {
     pump(400, || false);
     let (at, _) = v.clock().unwrap();
     assert!((at - 0.6).abs() < 0.11, "paused seek landed at {at}");
-    shot(&s, "player");
     v.set_volume(40, false);
+    shot(&s, "player");
     assert_eq!(s.settings.borrow().volume, 40);
     v.mute();
     assert!(s.settings.borrow().muted);
@@ -475,7 +475,8 @@ fn live_rows(s: &Explorer, root: &Path, dir: &Path, wait: &dyn Fn()) {
         files: 1,
         speed: 1e6,
     });
-    assert!(cover("Downloading"));
+    assert!(cover("60%"));
+    pump(900, || false);
     shot(s, "downloading");
     s.sync.running.set(false);
     s.show_waits();

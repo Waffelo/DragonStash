@@ -477,9 +477,13 @@ pub struct Viewer {
     bar: gtk::Box,
     time: gtk::Label,
     timeline: gtk::Scale,
-    sound: gtk::Box,
     mute: gtk::Button,
     level: gtk::Scale,
+    /// Slides in above the speaker while the pointer is on either of them.
+    loud: gtk::Revealer,
+    near: [gtk::EventControllerMotion; 2],
+    /// Until when the slider stays, so the pointer can cross the gap.
+    linger: Cell<std::time::Instant>,
     volume: Cell<(u32, bool)>,
     /// Shown instead of a file that is gone or broken.
     lost: gtk::Box,
@@ -683,7 +687,9 @@ impl Viewer {
         if let Some(p) = self.player.borrow().as_ref() {
             p.clock.volume.store(heard as u64, Ordering::Relaxed);
         }
-        self.moved.set(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.moved.set(now);
+        self.linger.set(now + Duration::from_millis(900));
         if let Some(save) = self.save_volume.borrow().as_ref() {
             save(percent, muted);
         }
@@ -757,7 +763,7 @@ impl Viewer {
     }
     fn playable(&self, on: bool) {
         let path = &self.items[self.index.get()].path;
-        self.sound
+        self.mute
             .set_visible(library::kind(path) == library::Kind::Video);
         self.bar.set_visible(on);
         self.show_playing(false);
@@ -815,6 +821,15 @@ impl Viewer {
             .borrow()
             .as_ref()
             .is_some_and(|p| !p.paused.load(Ordering::Relaxed));
+        let now = std::time::Instant::now();
+        let near = self.mute.is_mapped() && self.near.iter().any(|m| m.contains_pointer());
+        if near {
+            self.moved.set(now);
+            self.linger
+                .set(self.linger.get().max(now + Duration::from_millis(300)));
+        }
+        self.loud
+            .set_reveal_child(self.mute.is_mapped() && now < self.linger.get());
         let rest = playing && self.moved.get().elapsed() > Duration::from_millis(2500);
         self.bar.set_opacity(if rest { 0. } else { 1. });
     }
@@ -907,15 +922,25 @@ pub fn show(
     bar.append(&play);
     bar.append(&timeline);
     bar.append(&time);
-    let sound = hbox(4);
     let mute = icon_button("volume", "Mute (M)");
-    let level = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 5.);
-    level.set_width_request(90);
+    bar.append(&mute);
+    let level = gtk::Scale::with_range(gtk::Orientation::Vertical, 0., 100., 5.);
+    level.set_inverted(true);
+    level.set_height_request(120);
+    level.add_css_class("loud");
     level.update_property(&[gtk::accessible::Property::Label("Volume")]);
-    sound.append(&mute);
-    sound.append(&level);
-    bar.append(&sound);
+    let loud = gtk::Revealer::builder()
+        .child(&level)
+        .transition_type(gtk::RevealerTransitionType::SlideUp)
+        .transition_duration(140)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::End)
+        .build();
+    let near = [(); 2].map(|_| gtk::EventControllerMotion::new());
+    mute.add_controller(near[0].clone());
+    loud.add_controller(near[1].clone());
     over.add_overlay(&bar);
+    over.add_overlay(&loud);
     let lost = vbox(14);
     lost.set_halign(gtk::Align::Center);
     lost.set_valign(gtk::Align::Center);
@@ -965,7 +990,9 @@ pub fn show(
         bar,
         time,
         timeline: timeline.clone(),
-        sound,
+        loud,
+        near,
+        linger: Cell::new(std::time::Instant::now()),
         mute: mute.clone(),
         level: level.clone(),
         volume: Cell::new((settings.volume, settings.muted)),
@@ -1020,6 +1047,7 @@ pub fn show(
     });
     let (percent, muted) = viewer.volume.get();
     viewer.set_volume(percent, muted);
+    viewer.linger.set(std::time::Instant::now());
     let weak = Rc::downgrade(&viewer);
     mute.connect_clicked(move |_| {
         if let Some(v) = weak.upgrade() {
