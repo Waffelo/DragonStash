@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1500 540" width="1500" height="540">
+ <title>DragonStash — three studies of a very possessive collector</title>
+ <defs>
+  <g id="coin" fill="#ffb332">
+   <path d="M-23 0v7c1 10 45 10 46 0V0"/>
+   <ellipse rx="23" ry="7" fill="#ffda68"/>
+   <path d="M-10 0h15m4 8v4" stroke="#cf7025" stroke-width="3"/>
+  </g>
+  <g id="stack">
+   <use xlink:href="#coin"/><use xlink:href="#coin" y="-10"/><use xlink:href="#coin" x="3" y="-20"/>
+  </g>
+  <g id="print">
+   <path fill="#fff5df" d="M-57-52H57V60H-57Z"/>
+   <path fill="#8f80ae" stroke="none" d="M-49-44H49V41H-49Z"/>
+   <circle fill="#ffb24c" stroke="none" cx="20" cy="-17" r="17"/>
+   <path fill="#47324e" stroke="none" d="M-49 14l28-38 34 44L33 2l16 16v23h-98Z"/>
+   <path fill="#f3c5a1" stroke="none" d="M-34-6l13-18L-6-4l-14-7-6 7-1-6Z"/>
+  </g>
+  <g id="paw">
+   <path fill="#cd3438" d="M-23-32Q-22-20-33-10C-49 8-29 17-17 13Q-7 21 5 15C24 21 39 5 27-10L17-29"/>
+   <path fill="#ff6743" stroke="none" d="M-31-5q10-14 16-6l-7 4zm24-7q13-9 16 1l-9-1-6 5Z"/>
+   <path fill="#ffe1aa" stroke-width="3" d="M-30 4q-9 2-9 15l13-7M-10 6q-8 5-6 16l12-9M11 5q-5 4-4 14l12-8"/>
+  </g>
+  <g id="wing">
+   <path fill="#742338" d="M0 0Q-16-98 77-194C83-116 152-83 128-7Q103-50 71-27 56-46 36-24L27 8Z"/>
+   <path fill="#bb2937" d="M16-15Q24-114 68-157 64-93 99-53Q54-85 36-24Z" stroke="none"/>
+   <path fill="#ed4535" d="M-3-3Q-24-106 80-209L76-181Q32-127 26-55L69-122 27-14 6 14"/>
+   <path d="M78-200l14-17-7 35-10 5Z" fill="#ffdc9e"/>
+   <path d="M72-147Q86-85 71-28M80-130Q110-68 126-22" fill="none" stroke-width="3"/>
+  </g>
+  <g id="face">
+   <!-- Ear and crown behind the brow. -->
+   <path fill="#732337" d="M-56-20Q-103-27-121-67L-79-60-87-77Q-50-69-30-42Z"/>
+   <path fill="#483044" d="M-57-41Q-84-74-76-112C-62-85-46-76-15-62Z"/>
+   <path fill="#ee4936" d="M-73-12Q-77-56-34-65L-44-78-11-69-15-83 26-64Q61-64 71-29L87-6 73 1 98 12 77 19 82 32 46 25Q29 60-9 62L-65 55C-89 53-117 32-103 10L-75 1Z"/>
+   <path fill="#b42235" stroke="none" d="M-3-61Q47-60 50-16L77-10 63 0 87 12 63 14 67 24 42 17Q21 60-34 51L-10 28 24 12 6-7 29-19Z"/>
+   <path fill="#ff8050" stroke="none" d="M-67-31Q-52-64-17-57L-36-48-28-45-52-38Z"/>
+   <path fill="#493044" d="M18-55Q51-99 103-101Q65-80 54-41L34-33Z"/>
+   <path fill="#846075" stroke="none" d="M32-57Q59-86 83-92L56-72 41-53Z"/>
+   <path fill="none" stroke="#ffc64d" stroke-width="7" d="M50-83q12 4 17 14"/>
+   <path fill="#f04d39" d="M47-28Q81-60 125-53L103-33 113-30Q96-6 54-9"/>
+   <path fill="#892535" stroke="none" d="M58-21Q86-43 110-47L87-29 96-28Q79-16 58-21Z"/>
+   <!-- One sleepy eye, one raised brow. -->
+   <path fill="#ffe5ae" d="M-72-19l22 4-5 23-19-6ZM-32-14Q-14-5 20-20 1 23-25 5Z"/>
+   <path fill="#ffac26" stroke-width="2.5" d="M-65-17l10 2q2 22-10 15ZM-21-10l20-2Q-8 12-19 5Z"/>
+   <path fill="#2c1b2b" stroke="none" d="M-61-14l5 1-3 13ZM-16-10h8l-6 14Z"/>
+   <path fill="none" stroke-width="7" d="M-34-14Q-11-5 24-22M-72-20l24 6M-32-30Q-6-46 15-35"/>
+   <path fill="#ffbe74" d="M-95 29Q-63 56 10 23 0 66-44 61-89 59-95 29Z"/>
+   <path fill="#fa593b" d="M-43-4Q-58 5-83 0C-108-4-120 12-107 30Q-87 55-32 40 0 33 12 20"/>
+   <path stroke="none" fill="#ff9660" d="M-105 12Q-97-2-75 6L-91 8-95 14Z"/>
+   <path fill="#311e2b" stroke="none" d="M-89 22q-5-15 9-9l7 8-8-2Z"/>
+   <path fill="none" stroke-width="3" d="M8 16q9-2 12 8M-70 29h1m8-5h1m5 7h1"/>
+   <path fill="#fff1cd" stroke-width="3" d="M-22 37l10 12 4-18Z"/>
+   <path fill="#ff943e" stroke="none" d="M26-3l11-6 9 5-12 8Zm13 12 12-6 9 4-12 8ZM22 17l7-6 7 3-9 8Z"/>
+  </g>
+  <g id="plates" fill="none" stroke="#a84234" stroke-width="3">
+   <path d="M-33 0Q-6 19 32 4M-38 25Q-5 44 38 29M-37 52Q-4 70 40 53M-33 78Q-5 95 35 79"/>
+  </g>
+ </defs>
+ <path fill="#202023" d="M0 0H1500V540H0Z"/>
+ <path stroke="#403e41" d="M500 38V504M1000 38V504"/>
+ <g stroke="#281927" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="#db3434">
+  <g id="keeper" transform="translate(249 350)">
+   <path fill="#e68c29" d="M-196 66l41-35 45 2 47-49L50-7l37 33 51-6 38 41Q0 99-196 66Z"/>
+   <use xlink:href="#stack" x="-150" y="53"/><use xlink:href="#stack" x="126" y="42"/>
+   <use xlink:href="#wing" transform="translate(-65 -64) scale(-.84 .83)"/>
+   <use xlink:href="#wing" transform="translate(70 -60) scale(.93 .9)"/>
+   <path d="M-55-151Q-89-88-85-58C-164-87-148 20-83 15L99 15C140-3 124-81 85-91L42-184Z"/>
+   <path fill="#ff974b" d="M-50-154Q-104-56-47 7L41 7Q76-87 1-174Z"/>
+   <use xlink:href="#plates" transform="translate(-15 -108) scale(1.35 1.15)"/>
+   <path d="M-70-106Q-101-99-92-51L-84 1-48 5-50-82M54-104Q84-105 81-56L65 3 26 6 36-76"/>
+   <use xlink:href="#paw" x="-67" y="13"/><use xlink:href="#paw" x="44" y="13"/>
+   <path fill="#b42b37" d="M102-72C195-11 110 46 64 58Q162 67 182-33L162-44 195-86 208-30 193-36C189 80 43 107 7 51Q109 23 86-27"/>
+   <use xlink:href="#face" transform="translate(-19 -193) rotate(-8) scale(1.09)"/>
+   <use xlink:href="#stack" x="-109" y="63"/><use xlink:href="#coin" x="-65" y="69"/><use xlink:href="#stack" x="-8" y="56"/><use xlink:href="#coin" x="28" y="76"/><use xlink:href="#coin" transform="translate(159 64) rotate(-20)"/>
+  </g>
+  <g id="curator" transform="translate(751 350)">
+   <use xlink:href="#print" transform="translate(-135 23) rotate(-20) scale(1.06 .74)"/>
+   <use xlink:href="#print" transform="translate(17 33) rotate(9) scale(1.5 .75)"/>
+   <use xlink:href="#print" transform="translate(117 13) rotate(22) scale(1.15 .74)"/>
+   <path d="M79-18C231 14 240-184 146-182Q103-184 121-217L139-208 131-254 92-223 110-222C64-147 175-186 170-119Q161-62 76-76Z"/>
+   <path d="M-147-28Q-99-142 48-122C169-154 189-14 101 4L-87 20Z"/>
+   <path fill="#ac2736" d="M122-95Q184-13 95 0L42 11Q16 3 39-23L72-30Q33-48 74-89"/>
+   <use xlink:href="#wing" transform="translate(-43 -102) rotate(39) scale(.92 .88)"/>
+   <path fill="#ff9f56" d="M-118-80Q-21-15 70-32 27 23-87 13Z"/>
+   <use xlink:href="#print" transform="translate(-43 17) rotate(-10) scale(1.2 .88)"/>
+   <path d="M-160-54Q-217-28-190 24L-156 30-129-30"/>
+   <use xlink:href="#paw" transform="translate(-174 28) rotate(12)"/>
+   <path d="M23-75Q93-52 46-4L-1 24-32-8 5-45"/>
+   <use xlink:href="#paw" transform="translate(-21 12) rotate(35)"/>
+   <use xlink:href="#face" transform="translate(-95 -92) rotate(-16) scale(1.03)"/>
+   <path fill="#ff8390" stroke-width="3" d="M-167-28q6 19 17-4Z"/>
+   <path fill="none" stroke="#ffac50" d="M-209-164l-10-19m28 11-2-22m-29 45-15-9"/>
+  </g>
+  <g id="menace" transform="translate(1243 349)">
+   <path d="M-30-204Q-136-113-84-18C-51 49 110 50 125-27Q131-115 40-180Z"/>
+   <path fill="#ff9d4f" d="M27-172Q110-122 104-53L72-13Q71-95 7-133Z"/>
+   <path d="M82-91Q128-78 133-3L97 12 70-52"/>
+   <use xlink:href="#paw" transform="translate(116 5) rotate(-8)"/>
+   <path d="M-94-80Q-137 16-36 17L46 13Q79-10 25-32L-9-32Q12-82-36-105"/>
+   <use xlink:href="#paw" transform="translate(38 7) rotate(-11)"/>
+   <use xlink:href="#wing" transform="translate(32 -91) rotate(-21) scale(-.84 .85)"/>
+   <use xlink:href="#face" transform="translate(45 -196) rotate(11) scale(-1.04 1.04)"/>
+   <path fill="#ff8292" stroke-width="3" d="M99-138q-2 29 14 3Z"/>
+   <use xlink:href="#print" transform="translate(-157 -37) rotate(-14) scale(.88)"/>
+   <path d="M-64-67Q-137-48-98 13C-66 70 111 19 176 8 112 57-42 107-137 44Q-182 13-171-29L-187-29-150-76-139-20-155-27C-173 33-84 36-78 5"/>
+   <path fill="none" stroke="#ff7641" d="M-134 27Q-101 70-6 52"/>
+   <use xlink:href="#stack" x="145" y="54"/><use xlink:href="#coin" x="99" y="66"/>
+  </g>
+ </g>
+ <g fill="#f9d9b4" font-family="sans-serif" font-weight="bold" font-size="18" letter-spacing="2" text-anchor="middle">
+  <text x="250" y="491">01 / THE KEEPER</text><text x="750" y="491">02 / CAUGHT BROWSING</text><text x="1250" y="491">03 / THE SHOW-OFF</text>
+ </g>
+</svg>
