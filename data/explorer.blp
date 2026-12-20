@@ -1,0 +1,74 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.ApplicationWindow window {
+  title: "DragonStash";
+  default-width: 1200;
+  default-height: 820;
+  content: Box {
+    orientation: vertical;
+    HeaderBar {
+      styles ["toolbar"]
+      [start] ToggleButton nav_toggle { icon-name: "sidebar-show-symbolic"; active: true; tooltip-text: "Library sidebar"; }
+      [start] Button open { label: "Open stash"; tooltip-text: "Choose or create a stash folder"; }
+      [title] SearchEntry search { placeholder-text: "Search files"; width-request: 240; }
+      [end] ToggleButton details_toggle { icon-name: "document-properties-symbolic"; active: true; tooltip-text: "Inspector"; }
+      [end] Button import { label: "Import"; sensitive: false; styles ["accent-button"] }
+    }
+    Paned {
+      vexpand: true;
+      position: 200;
+      resize-start-child: false;
+      start-child: Box nav {
+        orientation: vertical;
+        spacing: 6;
+        styles ["panel"]
+        Label { label: "DragonStash"; xalign: 0; styles ["title-3"] }
+        Label { label: "LIBRARY"; xalign: 0; margin-top: 20; styles ["caption","dim-label"] }
+        ToggleButton all { label: "All files"; active: true; }
+        ToggleButton missing { label: "Missing"; group: all; }
+        Box { vexpand: true; }
+        Button refresh { label: "Refresh"; sensitive: false; }
+      };
+      end-child: Paned {
+        position: 719;
+        resize-end-child: false;
+        start-child: Box {
+          orientation: vertical;
+          Label heading { label: "Explorer"; xalign: 0; margin-start: 10; margin-top: 9; margin-bottom: 7; styles ["heading"] }
+          Stack stack {
+            vexpand: true;
+            Label empty { label: "Open a folder to create or browse a stash"; wrap: true; justify: center; styles ["dim-label"] }
+            ScrolledWindow gallery {
+              hscrollbar-policy: never;
+              FlowBox grid {
+                valign: start;
+                selection-mode: single;
+                homogeneous: true;
+                min-children-per-line: 1;
+                max-children-per-line: 30;
+                column-spacing: 4;
+                row-spacing: 4;
+              }
+            }
+          }
+        };
+        end-child: Box inspector {
+          orientation: vertical;
+          spacing: 10;
+          styles ["panel"]
+          Label { label: "Inspector"; xalign: 0; styles ["title-4"] }
+          AspectFrame {
+            ratio: 1;
+            obey-child: false;
+            child: Picture preview { can-shrink: true; };
+          }
+          Label filename { label: "Select a file"; wrap: true; wrap-mode: word_char; xalign: 0; selectable: true; styles ["heading"] }
+          Separator {}
+          Label metadata { xalign: 0; wrap: true; selectable: true; styles ["dim-label"] }
+        };
+      };
+    }
+    Label status { label: "No stash open"; xalign: 0; ellipsize: middle; styles ["status"] }
+  };
+}

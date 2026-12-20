@@ -1,0 +1,13 @@
+window {background: #171717; color: #eee;}
+headerbar {background: #1d1d1d; min-height:44px; padding:0 8px;}
+button, entry {border-radius:3px;}
+.accent-button {background:#ff8a3d; color:#171717; font-weight:bold;}
+.panel {background:#1d1d1d; padding:16px 12px;}
+.panel button {min-height:26px;}
+.panel button:checked {background:#493225; color:#ffad75;}
+.status {background:#1d1d1d; padding:6px 12px; font-size:12px;}
+flowbox {padding:4px;}
+flowboxchild {padding:0; border-radius:0; background:#242424;}
+flowboxchild:selected {outline:3px solid #ff8a3d; outline-offset:-3px;}
+flowboxchild .check {opacity:0; background:#ff8a3d; color:#171717; margin:5px; padding:3px; border-radius:3px;}
+flowboxchild:selected .check {opacity:1;}

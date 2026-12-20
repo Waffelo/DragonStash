@@ -1,0 +1,35 @@
+{
+  "app-id": "io.github.dragonstash.DragonStash",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "50",
+  "sdk": "org.gnome.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "dragonstash",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=fallback-x11",
+    "--socket=wayland",
+    "--device=dri"
+  ],
+  "modules": [
+    {
+      "name": "dragonstash",
+      "buildsystem": "meson",
+      "builddir": true,
+      "build-options": {
+        "append-path": "/usr/lib/sdk/rust-stable/bin",
+        "build-args": ["--share=network"],
+        "env": { "CARGO_HOME": "/run/build/dragonstash/cargo-home" }
+      },
+      "sources": [
+        { "type": "file", "path": "../meson.build" },
+        { "type": "file", "path": "../Cargo.toml" },
+        { "type": "file", "path": "../Cargo.lock" },
+        { "type": "file", "path": "../build.rs" },
+        { "type": "dir", "path": "../src", "dest": "src" },
+        { "type": "dir", "path": "../data", "dest": "data" },
+        { "type": "dir", "path": "../migrations", "dest": "migrations" }
+      ]
+    }
+  ]
+}

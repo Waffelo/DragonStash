@@ -1,0 +1,16 @@
+[package]
+name = "dragonstash"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread","macros"] }
+async-channel = "2"
+sqlx = { version = "0.8", default-features = false, features = ["sqlite","runtime-tokio","migrate","macros"] }
+sha2 = "0.10"
+tempfile = "3"
+[profile.dev]
+debug = 0
