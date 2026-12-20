@@ -19,11 +19,27 @@ pub struct Item {
     pub id: i64,
     pub path: PathBuf,
     pub missing: bool,
+    pub revision: Revision,
+    pub tags: Vec<(String, String)>,
+}
+
+/// Inode and nanosecond change time also cover same-length replacements.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Revision(u64, u64, i64, i64);
+
+pub fn revision(path: &Path) -> Option<Revision> {
+    use std::os::unix::fs::MetadataExt;
+    if !present(path) {
+        return None;
+    }
+    let m = path.metadata().ok()?;
+    Some(Revision(m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 pub struct Library {
     root: PathBuf,
     db: SqlitePool,
+    has_tags: bool,
     remote: bool,
     offline: bool,
 }
@@ -144,7 +160,12 @@ async fn connect(
     if !offline {
         sqlx::migrate!("./migrations").run(&db).await?;
     }
+    // Older indexes may be read-only until their share is remounted.
+    let has_tags = !offline || sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'media_tags' AND type = 'table')")
+        .fetch_one(&db).await?;
     Ok(Library {
+        has_tags,
         root,
         db,
         remote,
@@ -210,6 +231,109 @@ fn place(root: PathBuf, source: PathBuf, hash: Vec<u8>, remote: bool) -> Result<
     Ok(())
 }
 
+// Treat sidecars as optional, untrusted metadata. Never follow paths from JSON.
+fn sidecar(source: &Path) -> Option<String> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    const MAX_BYTES: u64 = 1 << 20;
+    let mut appended = source.as_os_str().to_owned();
+    appended.push(".json");
+    let path = [source.with_extension("json"), PathBuf::from(appended)]
+        .into_iter()
+        .find(|p| p != source && present(p))?;
+    let file = File::from(
+        open(
+            &path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = vec![];
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let groups = json.get("post").unwrap_or(&json).get("tags")?.as_object()?;
+    let mut tags = vec![];
+    let mut recognized = false;
+    for (category, names) in groups {
+        if !matches!(
+            category.as_str(),
+            "artist"
+                | "general"
+                | "species"
+                | "character"
+                | "copyright"
+                | "meta"
+                | "lore"
+                | "invalid"
+        ) {
+            continue;
+        }
+        recognized = true;
+        for value in names.as_array()? {
+            let name = value.as_str()?.trim();
+            if name.is_empty()
+                || name.len() > 256
+                || name.chars().any(char::is_control)
+                || tags.len() >= 2048
+            {
+                return None;
+            }
+            let canonical = name.to_lowercase().replace(' ', "_");
+            if canonical.len() > 256 {
+                return None;
+            }
+            tags.push((category, canonical));
+        }
+    }
+    if !recognized {
+        return None;
+    }
+    serde_json::to_string(&tags).ok()
+}
+
+// Bulk operations avoid a SQL round trip for each tag.
+async fn refresh_tags(
+    db: &mut sqlx::SqliteConnection,
+    hash: &[u8],
+    tags: Option<String>,
+) -> Result<()> {
+    let Some(tags) = tags else { return Ok(()) };
+    let id: i64 = sqlx::query_scalar("SELECT id FROM media WHERE sha256 = ?")
+        .bind(hash)
+        .fetch_one(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM media_tags WHERE media_id = ?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO tags(category, name)
+                 SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)",
+    )
+    .bind(&tags)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO media_tags(media_id, tag_id)
+                 SELECT ?, tags.id FROM json_each(?) AS incoming JOIN tags
+                 ON tags.name = json_extract(incoming.value, '$[1]')
+                 AND tags.category = json_extract(incoming.value, '$[0]')",
+    )
+    .bind(id)
+    .bind(tags)
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
 impl Library {
     pub async fn import(&self, files: Vec<PathBuf>) -> Result<()> {
         ensure!(!self.offline, "Stash is offline and read-only");
@@ -225,11 +349,12 @@ impl Library {
     async fn import_one(&self, file: PathBuf) -> Result<()> {
         let root = self.root.clone();
         let remote = self.remote;
-        let (source, hash) = spawn_blocking(move || {
+        let (source, hash, tags) = spawn_blocking(move || {
             ensure!(online(&root, remote), "Stash is offline");
             let source = file.canonicalize()?;
             let hash = fingerprint(&source)?;
-            Ok::<_, anyhow::Error>((source, hash))
+            let tags = sidecar(&source);
+            Ok::<_, anyhow::Error>((source, hash, tags))
         })
         .await??;
         let path = media_name(&self.root, &source)?;
@@ -256,6 +381,8 @@ impl Library {
                 .await??;
                 if let Some(actual) = current {
                     if actual == hash {
+                        refresh_tags(&mut tx, &hash, tags).await?;
+                        tx.commit().await?;
                         return Ok(());
                     }
                     // Keep the modified file indexed under its own ID.
@@ -281,17 +408,46 @@ impl Library {
            ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256",
         )
         .bind(path)
-        .bind(hash)
+        .bind(&hash)
         .execute(&mut *tx)
         .await?;
+        refresh_tags(&mut tx, &hash, tags).await?;
         tx.commit().await?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn list(&self) -> Result<Vec<Item>> {
-        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, path FROM media ORDER BY id")
-            .fetch_all(&self.db)
+        self.page(0, i64::MAX).await
+    }
+
+    pub async fn page(&self, after: i64, limit: i64) -> Result<Vec<Item>> {
+        let mut tx = self.db.begin().await?;
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, path FROM media WHERE id > ? ORDER BY id LIMIT ?")
+                .bind(after)
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut tags = std::collections::HashMap::<i64, Vec<(String, String)>>::new();
+        if self.has_tags
+            && let Some((last, _)) = rows.last()
+        {
+            let grouped: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT mt.media_id, t.category, t.name FROM media_tags mt
+                 JOIN tags t ON mt.tag_id = t.id
+                 WHERE mt.media_id > ? AND mt.media_id <= ?
+                 ORDER BY mt.media_id, t.category, t.name",
+            )
+            .bind(after)
+            .bind(*last)
+            .fetch_all(&mut *tx)
             .await?;
+            for (id, category, name) in grouped {
+                tags.entry(id).or_default().push((category, name));
+            }
+        }
+        tx.commit().await?;
         let root = self.root.clone();
         let (offline, remote) = (self.offline, self.remote);
         spawn_blocking(move || {
@@ -300,9 +456,14 @@ impl Library {
                 .map(|(id, name)| {
                     let path = PathBuf::from(name);
                     ensure!(valid_relative(&path), "Invalid stored path");
-                    let location = root.join(&path);
-                    let missing = !available || !present(&location);
-                    Ok(Item { id, path, missing })
+                    let rev = available.then(|| revision(&root.join(&path))).flatten();
+                    Ok(Item {
+                        id,
+                        path,
+                        missing: rev.is_none(),
+                        revision: rev.unwrap_or_default(),
+                        tags: tags.remove(&id).unwrap_or_default(),
+                    })
                 })
                 .collect()
         })
@@ -313,6 +474,68 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sidecars_persist_by_page_and_refresh_on_duplicate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let a = temp.path().join("a.png");
+        let b = temp.path().join("b.png");
+        fs::write(&a, b"first")?;
+        fs::write(&b, b"second")?;
+        fs::write(
+            a.with_extension("json"),
+            r#"{"tags":{"artist":["Main Artist"],"general":["Red","red"],"personal":["private"]}}"#,
+        )?;
+        fs::write(
+            temp.path().join("b.png.json"),
+            r#"{"post":{"tags":{"species":["Dragon"]}}}"#,
+        )?;
+        let library = open(temp.path()).await?;
+        library.import(vec![a.clone(), b.clone()]).await?;
+        library.db.close().await;
+        let library = open(temp.path()).await?;
+        let page = library.page(0, 1).await?;
+        assert_eq!(
+            page[0].tags,
+            vec![
+                ("artist".into(), "main_artist".into()),
+                ("general".into(), "red".into())
+            ]
+        );
+        fs::remove_file(b)?;
+        let next = library.page(page[0].id, 1).await?;
+        assert!(next[0].missing);
+        assert_eq!(next[0].tags, vec![("species".into(), "dragon".into())]);
+        fs::write(a.with_extension("json"), r#"{"tags":{"general":["blue"]}}"#)?;
+        library.import(vec![a.clone()]).await?;
+        fs::write(a.with_extension("json"), b"broken")?;
+        library.import(vec![a.clone()]).await?;
+        assert_eq!(
+            library.list().await?[0].tags,
+            vec![("general".into(), "blue".into())]
+        );
+        fs::write(&a, b"replacement")?;
+        library.import(vec![a]).await?;
+        assert!(library.list().await?[0].tags.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_ignores_links_and_oversized_input() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("a.png");
+        let path = source.with_extension("json");
+        let target = temp.path().join("notes");
+        fs::write(&target, r#"{"tags":{"general":["secret"]}}"#)?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(sidecar(&source).is_none());
+        fs::remove_file(&path)?;
+        let mut data = fs::read(&target)?;
+        data.resize((1 << 20) + 1, b' ');
+        fs::write(path, data)?;
+        assert!(sidecar(&source).is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn offline_reopen_dedup_missing_and_restore() -> Result<()> {

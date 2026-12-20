@@ -28,6 +28,7 @@ Adw.ApplicationWindow window {
         ToggleButton all { label: "All files"; active: true; }
         ToggleButton missing { label: "Missing"; group: all; }
         Box { vexpand: true; }
+        Button settings { label: "Preferences"; sensitive: false; }
         Button refresh { label: "Refresh"; sensitive: false; }
       };
       end-child: Paned {
@@ -41,14 +42,9 @@ Adw.ApplicationWindow window {
             Label empty { label: "Open a folder to create or browse a stash"; wrap: true; justify: center; styles ["dim-label"] }
             ScrolledWindow gallery {
               hscrollbar-policy: never;
-              FlowBox grid {
-                valign: start;
-                selection-mode: single;
-                homogeneous: true;
-                min-children-per-line: 1;
-                max-children-per-line: 30;
-                column-spacing: 4;
-                row-spacing: 4;
+              GridView grid {
+                min-columns: 1;
+                max-columns: 6;
               }
             }
           }
@@ -59,6 +55,7 @@ Adw.ApplicationWindow window {
           styles ["panel"]
           Label { label: "Inspector"; xalign: 0; styles ["title-4"] }
           AspectFrame {
+            height-request: 150;
             ratio: 1;
             obey-child: false;
             child: Picture preview { can-shrink: true; };
@@ -66,6 +63,11 @@ Adw.ApplicationWindow window {
           Label filename { label: "Select a file"; wrap: true; wrap-mode: word_char; xalign: 0; selectable: true; styles ["heading"] }
           Separator {}
           Label metadata { xalign: 0; wrap: true; selectable: true; styles ["dim-label"] }
+          ScrolledWindow {
+            vexpand: true;
+            hscrollbar-policy: never;
+            Box tag_box { orientation: vertical; spacing: 6; }
+          }
         };
       };
     }

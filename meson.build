@@ -15,7 +15,7 @@ custom_target('dragonstash',
   output: 'dragonstash',
   command: [
     find_program('sh'), '-ec',
-    'binary=$1; dest=$2; shift 2; "$@" && cp "$binary" "$dest"',
+    'binary=$1; dest=$2; shift 2; "$@" && cp "$binary" "$dest.new" && mv "$dest.new" "$dest"',
     'build-dragonstash', target_dir / profile / 'dragonstash', '@OUTPUT@',
     cargo, 'build', '--bin', 'dragonstash', cargo_args,
   ],

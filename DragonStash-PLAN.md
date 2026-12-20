@@ -1,6 +1,6 @@
 # DragonStash — Linux desktop implementation plan
 
-**Status** Design approved for compact mode. M1 verified. M2 is next. Performance numbers are starting targets to test.
+**Status** Design approved for compact mode. M1–M3 verified locally. M4 is next. Performance numbers are starting targets to test.
 
 ## Start here with OpenCode
 
@@ -77,8 +77,8 @@ Treat budgets as ceilings, never preallocate them. Reduce them on low-memory sys
 ## Milestones and acceptance checks
 
 - [x] **M1 — Local foundation.** Build a runnable GTK shell, create/open a stash, migrate SQLite and import local fixtures. Display the compact grid and inspector. Verify reopening offline, persisted relative paths, duplicate imports and a missing file.
-- [ ] **M2 — Progressive Explorer.** Implement virtualization, caching, adaptive scheduling, badges and Performance preferences. Test rapid scrolling, reversal, filtering, resizing, stale completions, cache corruption, eviction and cache clearing. Confirm visible images sharpen without layout jumps or incorrect tile reuse.
-- [ ] **M3 — Viewer and search.** Implement progressive viewer, filmstrip, GIF/video playback, tag counts, autocomplete and include/exclude filters. Verify keyboard navigation, single hover playback, oversize images, missing codecs and return to the same grid position.
+- [x] **M2 — Progressive Explorer.** Implement virtualization, caching, adaptive scheduling, badges and Performance preferences. Test rapid scrolling, reversal, filtering, resizing, stale completions, cache corruption, eviction and cache clearing. Confirm visible images sharpen without layout jumps or incorrect tile reuse.
+- [x] **M3 — Viewer and search.** Implement progressive viewer, filmstrip, GIF/video playback, tag counts, autocomplete and include/exclude filters. Verify keyboard navigation, single hover playback, oversize images, missing codecs and return to the same grid position.
 - [ ] **M4 — Provider and downloads.** Add connection, paged favorites, filters, filename preview, JSON export and persistent transfers. Mock limits, authentication errors, interrupted downloads, partial writes, checksum mismatches and disk-full recovery before live testing.
 - [ ] **M5 — Sync and MVP.** Add schedules, reconciliation, metadata refresh, history and repair. Test newly favorited old posts, partial scans, removed favorites, offline mounts and restart after a crash. Confirm personal metadata and originals survive.
 - [ ] **M6 — Organization and release.** Add multiple accounts, collections, saved searches, personal notes, privacy controls, backup/restore and optional reorganization. Validate portability, keyboard access, scaling, Flatpak permissions and performance before release.
@@ -126,3 +126,21 @@ python3 tools/fixtures.py /tmp/ds-demo
 - Claude Code reviewed storage separately. Added tests for changed files, symlinks, conflicting rows and simulated unmounted media. NVIDIA SkillSpector c41a67a static scans rated all three SKILL.md files low overall. The visualization instructions triggered a saved-state finding. A larger scan including its helper scripts terminated before completion. No external skills installed.
 - Risks include unverified Flatpak packaging (flatpak-builder unavailable), physical network disconnects, UTF-8 filenames, unsandboxed GdkPixbuf decoding and memory growing with item count. Figma quota blocked node 8-11. Visual comparison is pending. No benchmarks or live provider calls.
 - Next implement M2 virtualization and bounded progressive decoding with generation, revision and quality checks. Verify Glycin and Flatpak support early.
+
+### 2026-12-20 — M2 Progressive Explorer and M3 Viewer and search
+
+- Changed Cargo.toml, Cargo.lock, meson.build, flatpak/io.github.dragonstash.DragonStash.json, data/explorer.blp, data/style.css, src/{main,library,cache,grid,media,preferences,scheduler,search,viewer}.rs, migrations/0002_tags.sql, README.md and this log. Added keyset pages, recycled tiles, revision and generation checks, bounded scheduling, private WebP cache, preferences, playback, sidecars and search.
+- Tested with GStreamer 1.26.11, libwebp 1.6.0 and the M1 environment. Meson now replaces the executable atomically so an earlier open window can continue running.
+
+```sh
+export BLUEPRINT_COMPILER=/tmp/ds-blueprint/blueprint-compiler.py
+cargo fmt --check
+cargo test --locked --offline --quiet
+cargo clippy --locked --offline --all-targets --message-format short -- -D warnings
+meson compile -C build
+meson test -C build --print-errorlogs
+DRAGONSTASH_SCREENSHOT=/tmp/ds-window.png cargo test --locked --offline explorer_smoke -- --ignored --nocapture
+```
+
+- 28 unit tests and separate desktop test passed. Meson suite passed. Verified synthetic stale/downgrade rejection, 96→256 upgrade with fixed tile dimensions, fake-clock reversal, LRU eviction, corruption, clearing, sidecar tags, oversized input and absent decoder. Desktop exercise generated 300 PNGs plus GIF/WebM. Observed 194 bindings and 21 decoded previews initially. Verified rapid scroll and reversal, resize, filtering, viewer navigation/zoom/return, missing-file handling and exclusive hover ownership. GStreamer GIF frames tested separately.
+- Risks include full metadata retained in memory, in-process GdkPixbuf fallback (Glycin unavailable), untested physical low-memory and 100k benchmarks, codec-specific and Flatpak behavior, Figma comparison. Next implement M4 against mock data before live account requests. Respect the user's Claude handoff threshold and avoid simultaneous edits.
