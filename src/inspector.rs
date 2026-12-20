@@ -467,6 +467,11 @@ impl Explorer {
             ),
             ("copy", "Copy file".into(), act(Box::new(|s| s.copy_file()))),
             (
+                "bookmark",
+                "Write tags into file".into(),
+                act(Box::new(|s| s.write_tags())),
+            ),
+            (
                 "info",
                 "File metadata…".into(),
                 act(Box::new(|s| s.show_metadata())),

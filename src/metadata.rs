@@ -74,6 +74,13 @@ impl Explorer {
         }
     }
 
+    /// Put the library's tags inside the selected files themselves.
+    pub fn write_tags(&self) {
+        let ids: Vec<i64> = self.chosen().iter().map(item_id).collect();
+        if !ids.is_empty() {
+            self.run_task(engine::Task::Embed(Some(ids)));
+        }
+    }
     pub fn show_metadata(&self) {
         let Some((row, path)) = self.one() else {
             return;
@@ -98,11 +105,7 @@ impl Explorer {
         body.add_css_class("page-body");
         let (text, class, found) = match found {
             Err(e) => (format!("{e:#}"), "subtle", None),
-            Ok(None) => (
-                "This file has no embedded metadata. Turn on Write tags into images in Preferences, then sync.".into(),
-                "subtle",
-                None,
-            ),
+            Ok(None) => ("This file has no embedded metadata.".into(), "subtle", None),
             Ok(Some(f)) if f.program.is_none() => (
                 "This file has metadata from another program, but no DragonStash tags.".into(),
                 "subtle",
@@ -116,10 +119,14 @@ impl Explorer {
                     tags
                 };
                 if sort(&f.tags) == sort(&row.tags) {
-                    ("The tags in this file match your library.".into(), "good", Some(f))
+                    (
+                        "The tags in this file match your library.".into(),
+                        "good",
+                        Some(f),
+                    )
                 } else {
                     (
-                        "The tags in this file differ from your library. The next sync updates them if writing tags is on.".into(),
+                        "The tags in this file differ from your library.".into(),
                         "bad",
                         Some(f),
                     )
@@ -129,6 +136,10 @@ impl Explorer {
         let status = label(&text, &[class]);
         status.set_wrap(true);
         body.append(&status);
+        let write = gtk::Button::with_label("Write tags into this file");
+        write.set_halign(gtk::Align::Start);
+        write.set_visible(class != "good" && row.kind() != library::Kind::Video);
+        body.append(&write);
         if let Some(f) = found {
             let g = card(&body, "Details");
             let fact = |name: &str, value: &str| {
@@ -200,6 +211,11 @@ impl Explorer {
             .content_width(560)
             .child(&view)
             .build();
+        let (s, d, id) = (self.clone(), dialog.clone(), row.id);
+        write.connect_clicked(move |_| {
+            d.close();
+            s.run_task(engine::Task::Embed(Some(vec![id])));
+        });
         dialog.present(Some(&self.get::<adw::ApplicationWindow>("window")));
         dialog
     }

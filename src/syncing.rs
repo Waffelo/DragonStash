@@ -94,6 +94,7 @@ impl Explorer {
                         });
                         s.show_status();
                     }
+                    Event::Note(text) => s.notice(&text),
                     Event::Progress(p) => s.show_progress(p),
                     Event::Changed => s.sync_changed(),
                     Event::Done(result) => {

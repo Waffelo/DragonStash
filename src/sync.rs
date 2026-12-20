@@ -711,53 +711,82 @@ impl Library {
     }
 
     /// Write current tags into downloaded images whose block is missing or old.
-    /// Imported files are never changed. Returns how many were rewritten.
-    pub async fn embed(&self, stop: &AtomicBool, report: impl Fn(usize)) -> Result<usize> {
+    /// Imported files change only when listed in `only`, which also writes
+    /// files again that seem up to date. Returns written and skipped files.
+    pub async fn embed(
+        &self,
+        stop: &AtomicBool,
+        only: Option<&[i64]>,
+        report: impl Fn(usize),
+    ) -> Result<(usize, usize)> {
         use sha2::{Digest, Sha256};
-        type Row = (i64, String, Vec<u8>, String, String, i64, String, String);
+        type Row = (
+            i64,
+            String,
+            Vec<u8>,
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            String,
+        );
         self.writable()?;
-        let (mut after, mut written) = (0, 0);
+        let list = only.map(serde_json::to_string).transpose()?;
+        let (mut after, mut written, mut skipped) = (0, 0, 0);
         loop {
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT m.id,m.path,m.sha256,m.embedded,t.account,t.post_id,t.digest,
                  (SELECT coalesce(json_group_array(json_array(category,name)),'[]') FROM
                   (SELECT category,name FROM media_tags JOIN tags ON tags.id=tag_id
                    WHERE media_id=m.id ORDER BY category,name))
-                 FROM media m JOIN transfers t ON t.id=
+                 FROM media m LEFT JOIN transfers t ON t.id=
                   (SELECT max(id) FROM transfers WHERE local_hash=m.sha256 AND status='done')
-                 WHERE m.id>? ORDER BY m.id LIMIT 256",
+                 WHERE m.id>?1 AND ((?2 IS NULL AND t.id IS NOT NULL)
+                  OR m.id IN (SELECT value FROM json_each(?2)))
+                 ORDER BY m.id LIMIT 256",
             )
             .bind(after)
+            .bind(&list)
             .fetch_all(&self.db)
             .await?;
             let Some(last) = rows.last() else {
-                return Ok(written);
+                return Ok((written, skipped));
             };
             after = last.0;
             for (id, name, hash, mark, account, post, checksum, tags) in rows {
                 if stop.load(Ordering::Relaxed) {
-                    return Ok(written);
+                    return Ok((written, skipped));
                 }
                 let facts = crate::embed::Facts {
                     tags: serde_json::from_str(&tags)?,
                     post,
                     link: account
-                        .starts_with("e621:")
-                        .then(|| format!("https://e621.net/posts/{post}")),
+                        .filter(|a| a.starts_with("e621:"))
+                        .zip(post)
+                        .map(|(_, post)| format!("https://e621.net/posts/{post}")),
                     checksum,
                 };
                 let next = format!("{:x}", Sha256::digest(facts.block(true)));
-                if next == mark {
+                if next == mark && only.is_none() {
                     continue;
                 }
                 self.writable()?;
                 ensure!(valid_relative(Path::new(&name)), "Invalid stored path");
                 let path = self.root.join(&name);
-                if !present(&path) {
+                if !present(&path) || facts.tags.is_empty() {
+                    skipped += 1;
                     continue;
                 }
                 let new = rewrite(&path, &facts, &hash)?;
                 let mut tx = self.db.begin().await?;
+                if next == mark {
+                    // The trigger keeps tags only while this value changes.
+                    sqlx::query("UPDATE media SET embedded='' WHERE id=?")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                skipped += new.is_none() as usize;
                 if let Some(new) = &new {
                     sqlx::query("UPDATE transfers SET local_hash=? WHERE local_hash=?")
                         .bind(new)
@@ -1441,18 +1470,22 @@ mod tests {
         image.fill(0x654321ff);
         image.savev(&own, "png", &[])?;
         let untouched = fs::read(&own)?;
+        fs::write(
+            own.with_extension("json"),
+            r#"{"tags":{"general":["mine"]}}"#,
+        )?;
         db.import(vec![own.clone()]).await?;
 
         let target = dir.path().join("6 - A_B.png");
         let id = db.list().await?[0].id;
         let tags = db.list().await?[0].tags.clone();
-        assert_eq!(db.embed(&stop, |_| {}).await?, 1);
+        assert_eq!(db.embed(&stop, None, |_| {}).await?.0, 1);
         assert!(tags.len() == 2 && db.list().await?[0].tags == tags);
         let text = String::from_utf8_lossy(&fs::read(&target)?).into_owned();
         assert!(text.contains("<dragonstash:Program>DragonStash<"));
         assert!(text.contains("<rdf:li>sky</rdf:li>"));
         assert_eq!(fs::read(&own)?, untouched);
-        assert_eq!(db.embed(&stop, |_| {}).await?, 0);
+        assert_eq!(db.embed(&stop, None, |_| {}).await?.0, 0);
         // Neither a check nor a second post downloads it again.
         db.repair(&p, &stop).await?;
         assert!(db.queue("queued", 9).await?.is_empty());
@@ -1464,7 +1497,7 @@ mod tests {
             post.tags.insert("general".into(), vec!["sunset".into()]);
         }
         db.reconcile(&p, &o, &stop).await?;
-        assert_eq!(db.embed(&stop, |_| {}).await?, 1);
+        assert_eq!(db.embed(&stop, None, |_| {}).await?.0, 1);
         let text = String::from_utf8_lossy(&fs::read(&target)?).into_owned();
         assert!(text.contains(">sunset<") && !text.contains(">sky<"));
         let row = db.list().await?.remove(0);
@@ -1473,8 +1506,23 @@ mod tests {
         fs::remove_file(&target)?;
         assert!(db.restore_missing("test", &stop).await? > 0);
         db.transfer(&p, &o, &stop, |_| {}).await?;
-        assert_eq!(db.embed(&stop, |_| {}).await?, 1);
+        assert_eq!(db.embed(&stop, None, |_| {}).await?.0, 1);
         assert_eq!(db.list().await?[0].id, id);
+        // Asking for a file writes it whatever its origin, and again if needed.
+        let find = || async {
+            let rows = db.list().await?;
+            let row = rows.into_iter().find(|r| r.path.ends_with("own.png"));
+            row.context("own.png")
+        };
+        let one = [find().await?.id];
+        for _ in 0..2 {
+            assert_eq!(db.embed(&stop, Some(&one), |_| {}).await?, (1, 0));
+            let found = crate::embed::read(&fs::read(&own)?)?.unwrap();
+            assert_eq!(found.program.as_deref(), Some("DragonStash"));
+            assert_eq!(found.tags, [("general".to_owned(), "mine".to_owned())]);
+            assert_eq!(found.keywords, ["mine"]);
+            assert_eq!(find().await?.tags, found.tags);
+        }
         // Damage is still noticed.
         let mut bytes = fs::read(&target)?;
         *bytes.last_mut().unwrap() ^= 1;

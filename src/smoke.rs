@@ -515,6 +515,11 @@ fn live_rows(s: &Explorer, root: &Path, dir: &Path, wait: &dyn Fn()) {
     s.go(Page::Library(View::All));
     let more = dir.join("more");
     fixtures(&more, &["--count", "306"]);
+    std::fs::write(
+        more.join("Summit 0300.json"),
+        r#"{"tags":{"general":["inside"]}}"#,
+    )
+    .unwrap();
     let add = |names: std::ops::Range<usize>| {
         let files = names
             .map(|i| more.join(format!("Summit {i:04}.png")))
@@ -624,6 +629,18 @@ fn live_rows(s: &Explorer, root: &Path, dir: &Path, wait: &dyn Fn()) {
     shot(s, "metadata");
     dialog.force_close();
     pump(300, || false);
+
+    // Writing from the menu changes the file on disk.
+    let at = (0..s.filtered.n_items())
+        .find(|&i| s.at(i).unwrap().path.ends_with("Summit 0300.png"))
+        .unwrap();
+    s.selection.select_item(at, true);
+    s.write_tags();
+    pump(500, || s.sync.running.get() || s.working.get());
+    let data = std::fs::read(root.join("Summit 0300.png")).unwrap();
+    let found = embed::read(&data).unwrap().unwrap();
+    assert_eq!(found.program.as_deref(), Some("DragonStash"));
+    assert_eq!(found.keywords, ["inside"]);
 
     adj.set_value(0.);
     pump(500, || false);

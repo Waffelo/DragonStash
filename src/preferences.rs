@@ -608,8 +608,16 @@ impl Explorer {
         row(
             &g,
             "Write tags into images",
-            "Adds tags and the post link to downloaded images and GIFs, for other photo apps. The picture stays the same, but the file no longer matches its original checksum. The next sync includes files you already have.",
-            &toggle(c.files.embed, self.set(|c, v| c.files.embed = v)),
+            "Adds tags and the post link to downloaded images and GIFs, for other photo apps. The picture stays the same, but the file no longer matches its original checksum. Starts now with the files you have and continues with every download.",
+            &toggle(c.files.embed, {
+                let s = self.clone();
+                move |on| {
+                    s.configure(|c| c.files.embed = on);
+                    if on && s.root.borrow().is_some() {
+                        s.run_task(engine::Task::Embed(None));
+                    }
+                }
+            }),
         );
         row(
             &g,

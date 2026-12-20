@@ -14,7 +14,7 @@ Choose a folder for your stash, then **Import files** from the main menu. Files 
 
 Search with `sky -rain`, `tag:sky`, `file:Summit`, `id:4821930`, `type:gif` or `rating:s`. Select several files with Ctrl or Shift to favorite, tag or collect them together. Right-click a file, collection or saved search for more actions. Favorites, personal tags, notes and collections are local and are never changed by a sync.
 
-Double-click or press Enter to open the viewer. **Preferences → Shortcuts** lists every key. **Preferences → Storage & files** has filename rules, reorganizing with a preview, backup and restore. It can also write tags into downloaded images for other photo apps.
+Double-click or press Enter to open the viewer. **Preferences → Shortcuts** lists every key. **Preferences → Storage & files** has filename rules, reorganizing with a preview, backup and restore. **Write tags into images** stores the tags inside PNG, JPEG, WebP and GIF files, where other photo apps can read them. For single files use **Write tags into file** in the file menu.
 
 For a disposable demo, run these commands from the repository root.
 

@@ -14,10 +14,11 @@ const GIF_TRAILER: usize = 258;
 pub struct Facts {
     /// Category and name.
     pub tags: Vec<(String, String)>,
-    pub post: i64,
+    /// Unknown for files the user imported.
+    pub post: Option<i64>,
     pub link: Option<String>,
     /// Checksum of the file as the provider sent it.
-    pub checksum: String,
+    pub checksum: Option<String>,
 }
 
 fn escape(text: &str) -> String {
@@ -106,10 +107,17 @@ impl Facts {
     /// Our own block. `keywords` adds the standard field other apps read.
     pub fn block(&self, keywords: bool) -> String {
         let mut s = format!(
-            r#"{OURS} xmlns:dc="http://purl.org/dc/elements/1.1/"><dragonstash:Program>DragonStash</dragonstash:Program><dragonstash:PostId>{}</dragonstash:PostId><dragonstash:OriginalChecksum>{}</dragonstash:OriginalChecksum>"#,
-            self.post,
-            escape(&self.checksum)
+            r#"{OURS} xmlns:dc="http://purl.org/dc/elements/1.1/"><dragonstash:Program>DragonStash</dragonstash:Program>"#
         );
+        if let Some(post) = self.post {
+            s += &format!("<dragonstash:PostId>{post}</dragonstash:PostId>");
+        }
+        if let Some(sum) = &self.checksum {
+            s += &format!(
+                "<dragonstash:OriginalChecksum>{}</dragonstash:OriginalChecksum>",
+                escape(sum)
+            );
+        }
         if let Some(link) = &self.link {
             s += &format!("<dragonstash:Source>{}</dragonstash:Source>", escape(link));
         }
@@ -401,9 +409,9 @@ mod tests {
                 ("artist".into(), "a&b".into()),
                 ("general".into(), tag.into()),
             ],
-            post: 42,
+            post: Some(42),
             link: Some("https://e621.net/posts/42".into()),
-            checksum: "abc".into(),
+            checksum: Some("abc".into()),
         }
     }
     fn ffmpeg(args: &[&str], path: &Path, after: &[&str]) -> Vec<u8> {

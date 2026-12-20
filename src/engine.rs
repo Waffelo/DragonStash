@@ -25,9 +25,13 @@ pub enum Task {
     Transfer,
     /// Queue missing or damaged files again, then download.
     Repair,
+    /// Write tags into these files, or into every downloaded one.
+    Embed(Option<Vec<i64>>),
 }
 
 pub enum Event {
+    /// A result worth telling the user.
+    Note(String),
     Stage(String),
     Progress(Progress),
     /// Favorites read so far, with the total when a full scan knows it.
@@ -83,6 +87,26 @@ async fn provider(
     Provider::connect(&a.source, Some(&key), known.as_ref(), stop, slot, &report).await
 }
 
+async fn embed(
+    db: &Library,
+    stop: &AtomicBool,
+    only: Option<&[i64]>,
+    send: &impl Fn(Event),
+) -> Result<(usize, usize)> {
+    send(Event::Stage("Checking tags in files".into()));
+    let last = std::cell::Cell::new(std::time::Instant::now());
+    db.embed(stop, only, |n| {
+        if last.get().elapsed().as_millis() > 250 {
+            last.set(std::time::Instant::now());
+            send(Event::Stage(format!(
+                "Writing tags into files   ·   {}",
+                crate::widgets::thousands(n)
+            )));
+        }
+    })
+    .await
+}
+
 async fn run(
     root: &Path,
     task: Task,
@@ -91,6 +115,22 @@ async fn run(
     send: &impl Fn(Event),
 ) -> Result<bool> {
     let db = library::open(root).await?;
+    if let Task::Embed(only) = &task {
+        let (written, skipped) = embed(&db, stop, only.as_deref(), send).await?;
+        let files = |n: usize| match n {
+            1 => "1 file".to_owned(),
+            n => format!("{} files", crate::widgets::thousands(n)),
+        };
+        let mut text = format!("Tags written into {}", files(written));
+        if skipped > 0 {
+            text += &format!(
+                ". {} skipped: videos, missing or untagged files cannot hold tags",
+                files(skipped)
+            );
+        }
+        send(Event::Note(text));
+        return Ok(written > 0);
+    }
     let mut accounts = db.accounts().await?;
     if let Task::Due { launch } = task {
         let at = now();
@@ -159,21 +199,9 @@ async fn run(
         send(Event::Changed);
     }
     if files.embed && !stop.load(Ordering::Relaxed) {
-        send(Event::Stage("Checking tags in files".into()));
-        let last = std::cell::Cell::new(std::time::Instant::now());
-        let done = db
-            .embed(stop, |n| {
-                if last.get().elapsed().as_millis() > 250 {
-                    last.set(std::time::Instant::now());
-                    send(Event::Stage(format!(
-                        "Writing tags into files   ·   {}",
-                        crate::widgets::thousands(n)
-                    )));
-                }
-            })
-            .await;
+        let done = embed(&db, stop, None, send).await;
         match done {
-            Ok(n) => changed |= n > 0,
+            Ok((n, _)) => changed |= n > 0,
             Err(e) => {
                 failure.get_or_insert(e.context("Tags could not be written"));
             }
