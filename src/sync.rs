@@ -70,6 +70,17 @@ fn safe(text: &str) -> String {
     }
 }
 impl Post {
+    fn normalized_tags(&self) -> Result<String> {
+        let tags: Vec<_> = self
+            .tags
+            .iter()
+            .flat_map(|(category, tags)| {
+                tags.iter()
+                    .map(move |t| (category, t.to_lowercase().replace(' ', "_")))
+            })
+            .collect();
+        Ok(serde_json::to_string(&tags)?)
+    }
     fn asset(&self, sample: bool) -> (&str, &Asset) {
         if sample && let Some(s) = &self.sample {
             return ("sample", s);
@@ -255,6 +266,11 @@ impl Library {
         for (page, posts) in p.data.posts.chunks(100).enumerate() {
             self.writable()?;
             let mut tx = self.db.begin().await?;
+            let latest: i64 = sqlx::query_scalar("SELECT max(id) FROM sync_runs WHERE account=?")
+                .bind(account)
+                .fetch_one(&mut *tx)
+                .await?;
+            ensure!(latest == run, "A newer scan has started");
             for post in posts {
                 ensure!(
                     !stop.load(Ordering::Relaxed),
@@ -262,6 +278,11 @@ impl Library {
                 );
                 sqlx::query("INSERT INTO favorites(account,post_id,record,last_seen) VALUES(?,?,?,?) ON CONFLICT(account,post_id) DO UPDATE SET active=1,record=excluded.record,last_seen=excluded.last_seen")
                     .bind(account).bind(post.id).bind(serde_json::to_string(post)?).bind(run).execute(&mut *tx).await?;
+                let hashes:Vec<Vec<u8>>=sqlx::query_scalar("SELECT DISTINCT local_hash FROM transfers JOIN media ON media.sha256=transfers.local_hash WHERE account=? AND post_id=? AND status='done' AND digest IN (?,?)")
+                    .bind(account).bind(post.id).bind(&post.original.checksum).bind(post.sample.as_ref().map(|s|&s.checksum)).fetch_all(&mut *tx).await?;
+                for hash in hashes {
+                    refresh_tags(&mut tx, &hash, Some(post.normalized_tags()?)).await?;
+                }
                 if !post.matches(o) {
                     continue;
                 }
@@ -423,17 +444,17 @@ impl Library {
                 let path = copy_verified(&self.root, p, asset, &name, stop, &notify).await?;
                 self.import(vec![path.clone()]).await?;
                 let hash = fingerprint(&path)?;
-                let tags: Vec<_> = post
-                    .tags
-                    .iter()
-                    .flat_map(|(cat, tags)| tags.iter().map(move |t| (cat, t)))
-                    .collect();
                 let mut tx = self.db.begin().await?;
-                refresh_tags(&mut tx, &hash, Some(serde_json::to_string(&tags)?)).await?;
+                refresh_tags(&mut tx,&hash,Some(post.normalized_tags()?)).await?;
+                sqlx::query("UPDATE transfers SET local_hash=?,status='done',detail='',filename=? WHERE id=?")
+                    .bind(hash).bind(&name).bind(id).execute(&mut *tx).await?;
                 tx.commit().await?;
                 Ok::<_, anyhow::Error>(())
             }
             .await;
+            if result.is_ok() {
+                continue;
+            }
             let state = transfer_state(&result, stop);
             let detail = result
                 .as_ref()
@@ -614,6 +635,16 @@ mod tests {
         db.transfer(&p, &stop, |_| {}).await?;
         assert!(target.exists());
         assert_eq!(db.list().await?[0].tags.len(), 2);
+        p.data.posts[0]
+            .tags
+            .insert("general".into(), vec!["Changed Tag".into()]);
+        db.reconcile(&p, &opts, &stop).await?;
+        assert!(
+            db.list().await?[0]
+                .tags
+                .contains(&("general".into(), "changed_tag".into()))
+        );
+        assert_eq!(fs::read(&target)?, vec![42u8; 160000]);
         fs::remove_file(&target)?;
         db.repair(&p, &stop).await?;
         db.transfer(&p, &stop, |_| {}).await?;

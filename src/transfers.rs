@@ -55,7 +55,7 @@ impl Form {
             max_bytes: self.size.value() as u64 * 1048576,
             template: self.template.text().into(),
         };
-        let reload = matches!(action, Action::Run);
+        let reload = matches!(action, Action::Run | Action::Scan);
         self.buttons.set_sensitive(false);
         self.opts.set_sensitive(false);
         self.pause
