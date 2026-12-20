@@ -8,7 +8,6 @@ button:focus-visible, dropdown > button:focus-visible, switch:focus-visible, ent
 .toolbar button.toggle:checked {background:none;}
 .accent-toggle:checked {color:@ds_accent; background:none;}
 .accent-button {background:@ds_accent; color:#171717; font-weight:bold;}
-.new-files {box-shadow:0 2px 8px alpha(black,0.5);}
 .accent-button:hover {background:lighter(@ds_accent);}
 .accent-text {color:@ds_accent; font-weight:bold;}
 .subtle {color:@ds_dim;}
@@ -84,8 +83,9 @@ gridview.rows .check {margin:2px;}
 .inspector .tag-chip button.minus:hover, .inspector .tag-chip button.minus:focus {opacity:1;}
 .tag-other {color:@ds_dim;} .tag-contributor {color:#c9c9c9;} .tag-lore {color:#6fb59a;} .tag-meta {color:#dddddd;} .tag-invalid {color:@ds_bad;}
 .light .tag-contributor, .light .tag-meta {color:#555555;}
-.player-bar {background:alpha(black,0.72); color:white; border-radius:4px; margin:12px; padding:3px 12px 3px 5px; transition:opacity 200ms;}
-.loud {background:alpha(black,0.72); color:white; border-radius:4px; margin:0 13px 58px; padding:10px 5px;}
+.player-bar {background:@ds_head; color:@ds_text; border-top:1px solid @ds_line; padding:2px 8px; min-height:32px; transition:opacity 120ms;}
+.loud {background:@ds_head; color:@ds_text; border:1px solid @ds_line; border-bottom:none; padding:8px 0;}
+.loud scale {padding:8px 4px; min-width:0;}
 .player-bar scale {padding:6px 0;}
 .avatar-frame {border-radius:3px;}
 .status progressbar trough, .status progressbar progress {min-height:4px;}
@@ -122,12 +122,17 @@ textview.note {background:@ds_field; border-radius:3px; padding:6px;}
 .viewer .film {padding:6px 11px 7px;}
 .viewer .film button {padding:0; border-radius:0; background:@ds_tile; min-height:78px; min-width:78px;}
 .viewer .film button.current {outline:2px solid @ds_accent; outline-offset:-2px;}
-.viewer .step {background:alpha(black,0.35); color:white; border-radius:99px; min-width:34px; min-height:34px; margin:12px; padding:0;}
-.viewer .play {background:alpha(black,0.6); color:white; border-radius:99px; min-width:44px; min-height:44px; margin:16px; padding:0;}
+.viewer .step {background:none; color:white; min-width:32px; min-height:32px; margin:12px; padding:0;}
+.viewer .step:hover {background:@ds_raised;}
+.viewer .play {background:@ds_head; color:white; min-width:44px; min-height:44px; padding:0;}
+.toolbar button label {font-weight:normal;}
+.viewer .play:hover {background:@ds_raised;}
+windowcontrols > button > image {background:none; box-shadow:none;}
+windowcontrols > button:hover > image {background:@ds_raised; border-radius:3px;}
 
 .status {background:@ds_head; border-top:1px solid @ds_line; padding:0 13px; min-height:27px; font-size:0.92em;}
 .status button {min-height:18px; min-width:18px; padding:1px 4px;}
 .status scale {padding:0; min-width:128px;}
 .dot {min-width:7px; min-height:7px; border-radius:4px; background:@ds_dim;}
 .dot.good {background:@ds_good;} .dot.bad {background:@ds_bad;} .dot.busy {background:@ds_accent;}
-.floating {box-shadow:0 0 18px alpha(black,0.6);}
+.floating {border:1px solid @ds_line;}

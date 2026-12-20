@@ -68,14 +68,13 @@ glib::wrapper! {
 
 mod water {
     use adw::{prelude::*, subclass::prelude::*};
-    use gtk::{glib, graphene, gsk};
+    use gtk::{glib, graphene};
     use std::cell::{Cell, RefCell};
 
     #[derive(Default)]
     pub struct Tank {
         pub target: Cell<f64>,
         pub level: Cell<f64>,
-        pub phase: Cell<f64>,
         pub last: Cell<i64>,
         pub tick: RefCell<Option<gtk::TickCallbackId>>,
     }
@@ -94,29 +93,16 @@ mod water {
             if width < 1. || level <= 0. {
                 return;
             }
-            // The surface is calm when the tank is empty or full.
-            let wave = (height * 0.022).min(4.) * (4. * level * (1. - level)).sqrt();
-            snapshot.push_clip(&graphene::Rect::new(0., 0., width, height));
-            for (shift, alpha) in [(0., 0.28), (2.4, 0.38)] {
-                let path = gsk::PathBuilder::new();
-                path.move_to(0., height);
-                for i in 0..=24 {
-                    let x = i as f32 / 24.;
-                    let angle = x * 9. + self.phase.get() as f32 + shift;
-                    path.line_to(x * width, height * (1. - level) + wave * angle.sin());
-                }
-                path.line_to(width, height);
-                path.close();
-                let mut color = w.color();
-                color.set_alpha(alpha);
-                snapshot.append_fill(&path.to_path(), gsk::FillRule::Winding, &color);
-            }
-            snapshot.pop();
+            let mut color = w.color();
+            color.set_alpha(0.55);
+            let top = height * (1. - level);
+            let water = graphene::Rect::new(0., top, width, height - top);
+            snapshot.append_color(&color, &water);
         }
     }
 }
 glib::wrapper! {
-    /// Fills from the bottom like a water tank, across its whole width.
+    /// Fills flat from the bottom across its whole width.
     pub struct Tank(ObjectSubclass<water::Tank>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 impl Tank {
@@ -156,10 +142,14 @@ impl Tank {
                 let gap = imp.target.get() - imp.level.get();
                 imp.level
                     .set(imp.level.get() + gap * (1. - (-step * 7.).exp()));
-                imp.phase
-                    .set((imp.phase.get() + step * 3.) % std::f64::consts::TAU);
                 w.queue_draw();
-                glib::ControlFlow::Continue
+                if gap.abs() > 0.002 {
+                    return glib::ControlFlow::Continue;
+                }
+                // Full enough. The next change starts it again.
+                imp.level.set(imp.target.get());
+                imp.tick.take();
+                glib::ControlFlow::Break
             });
             imp.tick.replace(Some(tick));
         }

@@ -34,6 +34,7 @@ DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_l
 
 - Work on the first unchecked milestone with local fixtures. Check it off only after verifying its acceptance checks, then add a short entry under **Progress**.
 - Match `design/reference/Compact/`. Other mockups are obsolete.
+- Before any visible change, open the matching Compact PNG and read **Compact defaults** in the plan. Afterwards compare a 1200 × 820 test screenshot with it. Keep everything flat: solid fills, 1 px lines, 3 px corners, no shadows, gradients, pills or decorative motion. If the mockups do not cover something, reuse an existing control and ask.
 - Widgets stay on the GTK main thread. Accept previews only if library ID, revision and binding generation match and quality improves.
 - Media paths are relative. The live database stays local even for network media. Browsing works offline and after account removal.
 - Provider access is read-only and mocked in tests. Verify current e621 rules before live requests. Infer removals only after a complete full scan and keep files.

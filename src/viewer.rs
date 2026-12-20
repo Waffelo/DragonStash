@@ -470,7 +470,9 @@ pub struct Viewer {
     scroll: gtk::ScrolledWindow,
     film: gtk::Box,
     strip: gtk::ScrolledWindow,
-    thumbs: RefCell<Vec<(gtk::Picture, gtk::Label)>>,
+    thumbs: RefCell<Vec<(gtk::Picture, gtk::Label, bool)>>,
+    /// The file moves, whether or not it has a timeline.
+    moving: Cell<bool>,
     play: gtk::Button,
     /// Large button over the picture while nothing plays.
     big: gtk::Button,
@@ -479,8 +481,8 @@ pub struct Viewer {
     timeline: gtk::Scale,
     mute: gtk::Button,
     level: gtk::Scale,
-    /// Slides in above the speaker while the pointer is on either of them.
-    loud: gtk::Revealer,
+    /// Sits on the bar above the speaker while the pointer is on either of them.
+    loud: gtk::Box,
     near: [gtk::EventControllerMotion; 2],
     /// Until when the slider stays, so the pointer can cross the gap.
     linger: Cell<std::time::Instant>,
@@ -561,7 +563,7 @@ impl Viewer {
         }
         if self.film.is_visible() {
             // As many tiles as fit, with the current one near the middle.
-            let count = (self.strip.width() / 82).clamp(5, 24) as usize;
+            let count = (self.widget.width().max(self.scroll.width()) / 82).clamp(5, 24) as usize;
             let first = index
                 .saturating_sub(count / 2)
                 .min(self.items.len().saturating_sub(count));
@@ -594,7 +596,8 @@ impl Viewer {
                     }
                 });
                 self.film.append(&b);
-                self.thumbs.borrow_mut().push((picture, label));
+                let gif = library::kind(&self.items[i].path) == library::Kind::Gif;
+                self.thumbs.borrow_mut().push((picture, label, gif));
                 film.push(self.source(i));
             }
         }
@@ -624,12 +627,16 @@ impl Viewer {
             return;
         }
         if let Some(i) = u.slot {
-            if let Some((pic, label)) = self.thumbs.borrow().get(i)
+            if let Some((pic, label, gif)) = self.thumbs.borrow().get(i)
                 && let Ok(p) = u.result
             {
                 pic.set_paintable(Some(&texture(&p)));
                 label.set_visible(p.badge.is_some());
-                label.set_text(&format!("▷ {}", p.badge.as_deref().unwrap_or("")));
+                if *gif {
+                    label.set_text("GIF");
+                } else {
+                    label.set_text(&format!("▷ {}", p.badge.as_deref().unwrap_or("")));
+                }
             }
             return;
         }
@@ -652,6 +659,7 @@ impl Viewer {
                 self.resize();
                 let limited = self.zoom.get() > 0. && self.original.get() > edge;
                 let text = match p.badge {
+                    Some(_) if !self.bar.is_visible() => "GIF   ·   Click to play".into(),
                     Some(duration) => format!("{duration}   ·   Click to play"),
                     None if limited => {
                         format!("Showing {edge} px, full detail exceeds the viewer limit")
@@ -693,6 +701,14 @@ impl Viewer {
         if let Some(save) = self.save_volume.borrow().as_ref() {
             save(percent, muted);
         }
+    }
+    #[cfg(test)]
+    pub fn volume_parts(&self) -> (gtk::Widget, gtk::Widget, gtk::Widget) {
+        (
+            self.loud.clone().upcast(),
+            self.mute.clone().upcast(),
+            self.bar.clone().upcast(),
+        )
     }
     pub fn louder(&self, by: i32) {
         let (percent, muted) = self.volume.get();
@@ -762,10 +778,10 @@ impl Viewer {
         }
     }
     fn playable(&self, on: bool) {
-        let path = &self.items[self.index.get()].path;
-        self.mute
-            .set_visible(library::kind(path) == library::Kind::Video);
-        self.bar.set_visible(on);
+        // A GIF only loops, so it has no timeline and no sound.
+        let film = library::kind(&self.items[self.index.get()].path) == library::Kind::Video;
+        self.moving.set(on);
+        self.bar.set_visible(on && film);
         self.show_playing(false);
         self.big.set_visible(on);
     }
@@ -828,13 +844,24 @@ impl Viewer {
             self.linger
                 .set(self.linger.get().max(now + Duration::from_millis(300)));
         }
-        self.loud
-            .set_reveal_child(self.mute.is_mapped() && now < self.linger.get());
+        let open = self.mute.is_mapped() && now < self.linger.get();
+        if open
+            && let Some(over) = self.loud.parent()
+            && let Some(speaker) = self.mute.compute_bounds(&over)
+            && let Some(bar) = self.bar.compute_bounds(&over)
+        {
+            // Exactly as wide as the speaker button and resting on the bar.
+            self.loud.set_width_request(speaker.width() as i32);
+            self.loud
+                .set_margin_end(over.width() - (speaker.x() + speaker.width()) as i32);
+            self.loud.set_margin_bottom(over.height() - bar.y() as i32);
+        }
+        self.loud.set_visible(open);
         let rest = playing && self.moved.get().elapsed() > Duration::from_millis(2500);
         self.bar.set_opacity(if rest { 0. } else { 1. });
     }
     pub fn toggle(self: &Rc<Self>) {
-        if !self.bar.is_visible() {
+        if !self.moving.get() {
             return;
         }
         if let Some(player) = self.player.borrow().as_ref() {
@@ -927,15 +954,14 @@ pub fn show(
     let level = gtk::Scale::with_range(gtk::Orientation::Vertical, 0., 100., 5.);
     level.set_inverted(true);
     level.set_height_request(120);
-    level.add_css_class("loud");
+    level.set_halign(gtk::Align::Center);
     level.update_property(&[gtk::accessible::Property::Label("Volume")]);
-    let loud = gtk::Revealer::builder()
-        .child(&level)
-        .transition_type(gtk::RevealerTransitionType::SlideUp)
-        .transition_duration(140)
-        .halign(gtk::Align::End)
-        .valign(gtk::Align::End)
-        .build();
+    let loud = vbox(0);
+    loud.add_css_class("loud");
+    loud.set_halign(gtk::Align::End);
+    loud.set_valign(gtk::Align::End);
+    loud.set_visible(false);
+    loud.append(&level);
     let near = [(); 2].map(|_| gtk::EventControllerMotion::new());
     mute.add_controller(near[0].clone());
     loud.add_controller(near[1].clone());
@@ -985,6 +1011,7 @@ pub fn show(
         film,
         strip,
         thumbs: Default::default(),
+        moving: Cell::new(false),
         play: play.clone(),
         big: big.clone(),
         bar,

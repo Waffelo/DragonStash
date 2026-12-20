@@ -60,7 +60,7 @@ pub struct Settings {
 
 pub const LAYOUTS: [&str; 4] = ["", "{artist}/", "{year}/{month}/", "{year}/{artist}/"];
 pub const ACCENTS: [&str; 6] = [
-    "#ff9248", "#f5c451", "#6fcb97", "#62a8f0", "#b197fc", "#f08490",
+    "#ff8a3d", "#f5c451", "#6fcb97", "#62a8f0", "#b197fc", "#f08490",
 ];
 
 impl Default for Settings {
@@ -140,7 +140,7 @@ impl Settings {
             [
                 ("bg", "#171717"),
                 ("head", "#242424"),
-                ("panel", "#1f1f1f"),
+                ("panel", "#1d1d1d"),
                 ("card", "#222222"),
                 ("raised", "#2b2b2b"),
                 ("field", "#333333"),
@@ -169,7 +169,9 @@ impl Settings {
                 ("viewer", "#dddddd"),
             ]
         };
-        let mut css = format!("@define-color ds_accent {accent};\n");
+        let mut css = format!(
+            "@define-color ds_accent {accent};\n:root {{--accent-bg-color:{accent}; --accent-fg-color:#171717; --accent-color:{accent};}}\n"
+        );
         for (name, value) in colors {
             css.push_str(&format!("@define-color ds_{name} {value};\n"));
         }

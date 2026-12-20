@@ -597,8 +597,29 @@ impl Explorer {
         self.chrome();
     }
 
+    /// The inspector keeps its width when the navigation comes or goes.
+    fn keep_inspector(&self, width: i32) {
+        let paned = self.get::<gtk::Paned>("library");
+        if width < 1 || self.narrow.get() {
+            return;
+        }
+        glib::timeout_add_local_once(Duration::from_millis(20), move || {
+            paned.set_position(paned.width() - width - 1);
+        });
+    }
     fn open_viewer(&self, at: u32) {
         self.stop_hover();
+        let inspector = self.get::<gtk::Box>("inspector").width();
+        // Back leads to the view the file was opened from.
+        let from = self.get::<gtk::Label>("heading").label();
+        if let Some(text) = self
+            .get::<gtk::Button>("back")
+            .child()
+            .and_then(|c| c.last_child())
+            .and_downcast::<gtk::Label>()
+        {
+            text.set_label(&from);
+        }
         self.save_note();
         self.selection.select_item(at, true);
         let root = self.root.borrow().clone().unwrap_or_default();
@@ -656,10 +677,12 @@ impl Explorer {
             .set_visible_child_name("viewer");
         self.inspect();
         self.chrome();
+        self.keep_inspector(inspector);
         self.show_status();
     }
     fn close_viewer(&self) {
         let Some(v) = self.viewer.take() else { return };
+        let inspector = self.get::<gtk::Box>("inspector").width();
         v.stop();
         let window = self.get::<adw::ApplicationWindow>("window");
         if window.is_fullscreen() {
@@ -671,6 +694,7 @@ impl Explorer {
         self.viewer_text.take();
         self.inspect();
         self.chrome();
+        self.keep_inspector(inspector);
         self.show_status();
         if let Some(at) = self.current() {
             let grid = self.get::<gtk::GridView>("grid");
@@ -867,7 +891,7 @@ impl Explorer {
         let back = self.get::<gtk::Button>("back");
         let r = hbox(10);
         r.append(&icon("back"));
-        r.append(&label("Back to grid", &[]));
+        r.append(&label("All media", &[]));
         back.set_child(Some(&r));
         let s = self.clone();
         back.connect_clicked(move |_| s.close_viewer());

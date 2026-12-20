@@ -339,6 +339,19 @@ fn explorer_smoke() {
     assert!((at - 0.6).abs() < 0.11, "paused seek landed at {at}");
     v.set_volume(40, false);
     shot(&s, "player");
+    let level = |w: &gtk::Widget| w.compute_bounds(&v.widget).unwrap();
+    let (slider, speaker, bar) = v.volume_parts();
+    v.louder(0);
+    pump(300, || false);
+    let (slider, speaker, bar) = (level(&slider), level(&speaker), level(&bar));
+    assert!(
+        (slider.x() - speaker.x()).abs() < 2.,
+        "{slider:?} {speaker:?}"
+    );
+    assert!(
+        (slider.y() + slider.height() - bar.y()).abs() < 2.,
+        "{slider:?} {bar:?}"
+    );
     assert_eq!(s.settings.borrow().volume, 40);
     v.mute();
     assert!(s.settings.borrow().muted);
