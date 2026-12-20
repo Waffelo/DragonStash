@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DragonStash
+Comment=Keep and browse your favorites offline
+Exec=dragonstash
+Icon=io.github.dragonstash.DragonStash
+Terminal=false
+Categories=Graphics;Viewer;GTK;
+Keywords=favorites;archive;gallery;images;videos;
+StartupNotify=true

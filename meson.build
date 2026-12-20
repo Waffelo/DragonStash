@@ -26,4 +26,10 @@ custom_target('dragonstash',
   install_mode: 'rwxr-xr-x',
 )
 
+app_id = 'io.github.dragonstash.DragonStash'
+datadir = get_option('datadir')
+install_data('data' / app_id + '.desktop', install_dir: datadir / 'applications')
+install_data('data' / app_id + '.metainfo.xml', install_dir: datadir / 'metainfo')
+install_data('data' / app_id + '.svg', install_dir: datadir / 'icons/hicolor/scalable/apps')
+
 test('cargo', cargo, args: ['test'] + cargo_args, timeout: 600)

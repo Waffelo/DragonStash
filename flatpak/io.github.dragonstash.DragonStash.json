@@ -12,7 +12,11 @@
     "--socket=pulseaudio",
     "--socket=fallback-x11",
     "--socket=wayland",
-    "--device=dri"
+    "--device=dri",
+    "--filesystem=home",
+    "--filesystem=/run/media",
+    "--filesystem=/media",
+    "--filesystem=/mnt"
   ],
   "modules": [
     {
