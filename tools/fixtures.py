@@ -1,6 +1,8 @@
 """Generate deterministic PNG landscapes for offline testing."""
 
 import argparse
+import hashlib
+import json
 import random
 import struct
 import zlib
@@ -54,8 +56,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--count", type=int, default=24)
+    parser.add_argument("--provider",action="store_true")
     args = parser.parse_args()
     args.destination.mkdir(parents=True, exist_ok=True)
+    posts = []
     for i in range(args.count):
         with (args.destination / f"Summit {i:04}.png").open("xb") as file:
-            file.write(landscape(i))
+            data = landscape(i)
+            file.write(data)
+        if args.provider:
+            posts.append(dict(id=1000+i, rating="s", tags={"artist": ["summit"], "general": ["sky", f"palette_{i%4}"]},
+                              original=dict(name=f"Summit {i:04}.png",size=len(data),sha256=hashlib.sha256(data).hexdigest())))
+    if args.provider:
+        with (args.destination / "favorites.json").open("x") as file:
+            json.dump(dict(account="fixture", posts=posts), file)

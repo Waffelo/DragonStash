@@ -5,6 +5,7 @@ mod media;
 mod preferences;
 mod scheduler;
 mod search;
+mod transfers;
 mod viewer;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -55,7 +56,7 @@ impl Explorer {
     }
     fn busy(&self, busy: bool) {
         self.get::<gtk::Button>("open").set_sensitive(!busy);
-        for id in ["refresh", "import"] {
+        for id in ["refresh", "import", "downloads"] {
             self.get::<gtk::Button>(id)
                 .set_sensitive(!busy && self.root.borrow().is_some());
         }
@@ -176,6 +177,9 @@ impl Explorer {
     }
     fn connect(&self) {
         self.install_grid();
+        let s = self.clone();
+        self.get::<gtk::Button>("downloads")
+            .connect_clicked(move |_| transfers::show(s.clone()));
         let s = self.clone();
         self.filtered
             .connect_items_changed(move |_, _, _, _| s.visibility());
@@ -509,5 +513,16 @@ fn explorer_smoke() {
     wait();
     wait();
     s.exercise_hover();
+    let provider = dir.path().join("provider");
+    assert!(
+        std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/fixtures.py"))
+            .arg(&provider)
+            .args(["--provider", "--count", "3"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    transfers::smoke(s.clone(), provider);
     window.close();
 }

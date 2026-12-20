@@ -41,3 +41,17 @@ cargo test --locked explorer_smoke -- --ignored
 The last test opens a real GTK window and needs a desktop. Set DRAGONSTASH_SCREENSHOT to a PNG destination to capture the test window. The Flatpak manifest is for development and fetches crates during compilation. Packaging is unverified.
 
 Open [The night shift](tools/office.html) in a narrow browser window alongside Codex for an animated snapshot of the initial team.
+
+## Sync and downloads
+
+Open a stash and choose **Sync & downloads**. For a local test, create a separate source folder.
+
+```sh
+demo=$(mktemp -d)
+python3 tools/fixtures.py "$demo/provider" --provider
+cargo run --locked -- "$demo/stash"
+```
+
+Choose the provider folder containing favorites.json, preview the paths, scan favorites and use **Run / retry**. Scanning saves jobs before advancing a page checkpoint. Repair queues missing files or uses a separate destination for changed files. Unfavoriting leaves originals on disk. A stopped transfer restarts from zero on retry.
+
+The optional e621 mode is experimental and has only been tested against mock responses. The username and API key are entered for the current dialog. Closing clears the key. Account requests use GET and media requests omit credentials. Use only for content you are allowed to archive, follow the [provider rules](https://e621.net/wiki_pages/2425), and use data exports for bulk research. Remote transfers use original files with checksums. Sample selection is available for offline sources with sample metadata. The development Flatpak has no network permission. The loopback HTTP test requires permission to bind a local socket.

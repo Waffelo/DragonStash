@@ -1,6 +1,6 @@
 # DragonStash — Linux desktop implementation plan
 
-**Status** Design approved for compact mode. M1–M3 verified locally. M4 is next. Performance numbers are starting targets to test.
+**Status** Design approved for compact mode. M1–M3 verified locally. M4 mock checks passed. M5 in progress. Performance numbers are starting targets to test.
 
 ## Start here with OpenCode
 
@@ -79,7 +79,7 @@ Treat budgets as ceilings, never preallocate them. Reduce them on low-memory sys
 - [x] **M1 — Local foundation.** Build a runnable GTK shell, create/open a stash, migrate SQLite and import local fixtures. Display the compact grid and inspector. Verify reopening offline, persisted relative paths, duplicate imports and a missing file.
 - [x] **M2 — Progressive Explorer.** Implement virtualization, caching, adaptive scheduling, badges and Performance preferences. Test rapid scrolling, reversal, filtering, resizing, stale completions, cache corruption, eviction and cache clearing. Confirm visible images sharpen without layout jumps or incorrect tile reuse.
 - [x] **M3 — Viewer and search.** Implement progressive viewer, filmstrip, GIF/video playback, tag counts, autocomplete and include/exclude filters. Verify keyboard navigation, single hover playback, oversize images, missing codecs and return to the same grid position.
-- [ ] **M4 — Provider and downloads.** Add connection, paged favorites, filters, filename preview, JSON export and persistent transfers. Mock limits, authentication errors, interrupted downloads, partial writes, checksum mismatches and disk-full recovery before live testing.
+- [x] **M4 — Provider and downloads.** Add connection, paged favorites, filters, filename preview, JSON export and persistent transfers. Mock limits, authentication errors, interrupted downloads, partial writes, checksum mismatches and disk-full recovery before live testing.
 - [ ] **M5 — Sync and MVP.** Add schedules, reconciliation, metadata refresh, history and repair. Test newly favorited old posts, partial scans, removed favorites, offline mounts and restart after a crash. Confirm personal metadata and originals survive.
 - [ ] **M6 — Organization and release.** Add multiple accounts, collections, saved searches, personal notes, privacy controls, backup/restore and optional reorganization. Validate portability, keyboard access, scaling, Flatpak permissions and performance before release.
 
@@ -144,3 +144,21 @@ DRAGONSTASH_SCREENSHOT=/tmp/ds-window.png cargo test --locked --offline explorer
 
 - 28 unit tests and separate desktop test passed. Meson suite passed. Verified synthetic stale/downgrade rejection, 96→256 upgrade with fixed tile dimensions, fake-clock reversal, LRU eviction, corruption, clearing, sidecar tags, oversized input and absent decoder. Desktop exercise generated 300 PNGs plus GIF/WebM. Observed 194 bindings and 21 decoded previews initially. Verified rapid scroll and reversal, resize, filtering, viewer navigation/zoom/return, missing-file handling and exclusive hover ownership. GStreamer GIF frames tested separately.
 - Risks include full metadata retained in memory, in-process GdkPixbuf fallback (Glycin unavailable), untested physical low-memory and 100k benchmarks, codec-specific and Flatpak behavior, Figma comparison. Next implement M4 against mock data before live account requests. Respect the user's Claude handoff threshold and avoid simultaneous edits.
+
+### 2026-12-20 — M4 provider and downloads, M5 reconciliation groundwork
+
+- Changed Cargo.toml, Cargo.lock, data/explorer.blp, src/{main,library,sync,provider,transfers}.rs, migrations/0003_sync.sql, tools/fixtures.py, README.md and this log. Added read-only provider adapter, offline manifests, previews and filters, durable queue, history, atomic verified copies and explicit repair. Resuming a job restarts the file from zero.
+- Reviewed the [API wiki](https://e621.net/wiki_pages/2425), [favorites source](https://github.com/e621ng/e621ng/blob/master/app/logical/post_sets/favorites.rb), [post files](https://e621.wiki/post-files/) and [errors](https://e621.wiki/errors/). Use Basic auth only on the API, identifying User-Agent, numbered pages in favorite creation order, full reconciliation, one serialized request per second across accounts, bounded retry and Retry-After. Accept only supplied static1.e621.net/data URLs and verify original size and MD5. No forwarding credentials or redirects. Bulk lookups should use exports. No live account or CDN requests were made. Confirm permission for the intended download volume before live use.
+- Commands on the existing Linux desktop with FFmpeg, GStreamer and local loopback enabled
+
+```sh
+export BLUEPRINT_COMPILER=/tmp/ds-blueprint/blueprint-compiler.py
+cargo fmt --check
+cargo clippy --locked --offline --all-targets --message-format short -- -D warnings
+cargo test --locked --offline --quiet
+meson compile -C build
+DRAGONSTASH_SCREENSHOT=/tmp/ds-window.png cargo test --locked --offline explorer_smoke -- --ignored --nocapture
+```
+
+- 33 unit tests passed, including HTTP 429 retry, auth failure, numbered pages, paused partial transfer, checksum rejection, simulated short write then ENOSPC, restart, repair, partial scan retention and newly favorited old post. Separate desktop test passed with three queued fixture transfers, media added to the grid and original M2/M3 checks. The final ENOSPC injection was added after the desktop run. The ordinary sandbox denies listener creation so the HTTP tests used the host loopback.
+- Risks include unverified live interoperability, no strong-validator range resume, sample variants only in fixture mode, keys held only for the open dialog, metadata retained in memory, no network in development Flatpak. M5 remaining work includes startup and scheduled sync, metadata refresh for already indexed media, concurrency and crash checks. M6 remains open.

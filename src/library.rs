@@ -1,4 +1,6 @@
-//! Local library. File work is sequential per import and never runs on GTK.
+#[path = "sync.rs"]
+pub mod sync;
+// Local library. File work is sequential per import and never runs on GTK.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::{
