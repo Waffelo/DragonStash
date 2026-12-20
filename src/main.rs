@@ -1022,17 +1022,8 @@ impl Explorer {
             .take(4)
             .collect();
         for i in 0..4usize {
-            let p = gtk::Picture::builder()
-                .content_fit(gtk::ContentFit::Cover)
-                .can_shrink(true)
-                .build();
-            let frame = gtk::Overlay::builder()
-                .width_request(146)
-                .height_request(146)
-                .overflow(gtk::Overflow::Hidden)
-                .css_classes(["settings"])
-                .build();
-            frame.add_overlay(&p);
+            let (frame, p) = thumb(146);
+            frame.add_css_class("settings");
             grid.attach(&frame, (i % 2) as i32, (i / 2) as i32, 1, 1);
             if let Some(row) = rows.get(i) {
                 let path = self.full_path(row);

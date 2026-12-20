@@ -390,18 +390,11 @@ impl Explorer {
     ) -> (gtk::Box, gtk::Picture) {
         let r = hbox(12);
         r.add_css_class("transfer");
-        let picture = gtk::Picture::builder()
-            .content_fit(gtk::ContentFit::Cover)
-            .can_shrink(true)
-            .width_request(40)
-            .height_request(40)
-            .valign(gtk::Align::Center)
-            .overflow(gtk::Overflow::Hidden)
-            .build();
+        let (frame, picture) = thumb(40);
         if self.settings.borrow().blur > 0 {
             picture.add_css_class("blurred");
         }
-        r.append(&picture);
+        r.append(&frame);
         let text = vbox(1);
         text.set_hexpand(true);
         text.set_valign(gtk::Align::Center);

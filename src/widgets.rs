@@ -147,6 +147,22 @@ pub fn icon_button(name: &str, tip: &str) -> gtk::Button {
     set_icon(&b, name, tip);
     b
 }
+/// A cropped thumbnail of exactly this size, whatever the image's shape.
+pub fn thumb(size: i32) -> (gtk::Overlay, gtk::Picture) {
+    let picture = gtk::Picture::builder()
+        .content_fit(gtk::ContentFit::Cover)
+        .can_shrink(true)
+        .build();
+    let frame = gtk::Overlay::builder()
+        .width_request(size)
+        .height_request(size)
+        .overflow(gtk::Overflow::Hidden)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    frame.add_overlay(&picture);
+    (frame, picture)
+}
 pub fn label(text: &str, classes: &[&str]) -> gtk::Label {
     gtk::Label::builder()
         .label(text)

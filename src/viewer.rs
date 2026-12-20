@@ -460,14 +460,7 @@ impl Viewer {
                 .saturating_sub(count / 2)
                 .min(self.items.len().saturating_sub(count));
             for i in first..(first + count).min(self.items.len()) {
-                let picture = gtk::Picture::new();
-                picture.set_content_fit(gtk::ContentFit::Cover);
-                picture.set_can_shrink(true);
-                picture.set_size_request(78, 78);
-                let overlay = gtk::Overlay::new();
-                overlay.set_overflow(gtk::Overflow::Hidden);
-                overlay.set_size_request(78, 78);
-                overlay.set_child(Some(&picture));
+                let (overlay, picture) = thumb(78);
                 let label = gtk::Label::builder()
                     .halign(gtk::Align::End)
                     .valign(gtk::Align::End)
