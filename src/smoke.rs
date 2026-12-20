@@ -279,6 +279,20 @@ fn explorer_smoke() {
     assert!(s.viewer.borrow().is_none());
     assert_eq!(s.current(), Some(3));
     wait();
+    let columns = s.get::<gtk::GridView>("grid").max_columns();
+    for (key, at) in [
+        (gdk::Key::a, 2),
+        (gdk::Key::s, 2 + columns),
+        (gdk::Key::d, 3 + columns),
+        (gdk::Key::w, 3),
+    ] {
+        assert!(s.key(key, none));
+        assert_eq!(s.current(), Some(at));
+    }
+    s.get::<gtk::SearchEntry>("search").grab_focus();
+    assert!(!s.key(gdk::Key::a, none));
+    assert_eq!(s.current(), Some(3));
+    s.get::<gtk::GridView>("grid").grab_focus();
 
     s.configure(|c| c.list = true);
     wait();

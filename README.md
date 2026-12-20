@@ -14,7 +14,7 @@ Choose a folder for your stash, then **Import files** from the main menu. Files 
 
 Search with `sky -rain`, `tag:sky`, `file:Summit`, `id:4821930`, `type:gif` or `rating:s`. Select several files with Ctrl or Shift to favorite, tag or collect them together. Right-click a file, collection or saved search for more actions. Favorites, personal tags, notes and collections are local and are never changed by a sync.
 
-Double-click or press Enter to open the viewer. Use **A/D** to step, **W/S** for volume and **Space** to play or pause. GIFs start automatically. Click a sidebar heading to collapse it or use its **…** menu to move it.
+Use **W/A/S/D** to move around the Explorer grid. Double-click or press Enter to open the viewer. There, **A/D** steps between files, **W/S** adjusts volume and **Space** plays or pauses. GIFs start automatically. Click a sidebar heading to collapse it or use its **…** menu to move it.
 
 **Preferences → Storage & files → Write tags into files** embeds tags in downloaded PNG, JPEG, WebP, GIF, MP4 and WebM files up to 128 MiB. For selected files use **Write tags into file** in the file menu. See the [metadata standard](docs/metadata.md) for format limits and verification.
 

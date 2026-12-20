@@ -1107,6 +1107,7 @@ fn shortcuts() -> gtk::ScrolledWindow {
             &[
                 ("Search", "Ctrl F"),
                 ("Open the viewer", "Enter"),
+                ("Move in the grid", "W A S D or arrow keys"),
                 ("Select several", "Ctrl or Shift click"),
                 ("Select everything shown", "Ctrl A"),
                 ("Import files", "Ctrl I"),

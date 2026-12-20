@@ -892,6 +892,30 @@ impl Explorer {
             }
             gdk::Key::F10 => flip("details_toggle"),
             gdk::Key::F11 => self.fullscreen(),
+            gdk::Key::w | gdk::Key::a | gdk::Key::s | gdk::Key::d
+                if matches!(self.page.get(), Page::Library(_))
+                    && viewing.is_none()
+                    && !typing
+                    && !mods.intersects(gtk::accelerator_get_default_mod_mask()) =>
+            {
+                let count = self.filtered.n_items();
+                if count == 0 {
+                    return false;
+                }
+                let grid = self.get::<gtk::GridView>("grid");
+                let columns = grid.max_columns();
+                let next = self.current().map_or(0, |at| match key {
+                    gdk::Key::w if at >= columns => at - columns,
+                    gdk::Key::s if at / columns < (count - 1) / columns => {
+                        (at + columns).min(count - 1)
+                    }
+                    gdk::Key::a if !at.is_multiple_of(columns) => at - 1,
+                    gdk::Key::d if !(at + 1).is_multiple_of(columns) && at + 1 < count => at + 1,
+                    _ => at,
+                });
+                self.selection.select_item(next, true);
+                grid.scroll_to(next, gtk::ListScrollFlags::FOCUS, None);
+            }
             _ => {
                 let Some(v) = viewing.filter(|_| !typing && !control) else {
                     return false;
