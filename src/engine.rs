@@ -218,15 +218,22 @@ pub async fn net<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T, String> {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("network threads")
-        })
-        .spawn(work)
+    /// Stops the request when nobody waits for it anymore.
+    struct Running<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for Running<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let runtime = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("network threads")
+    });
+    let mut task = Running(runtime.spawn(work));
+    (&mut task.0)
         .await
         .map_err(|_| "The request stopped unexpectedly".to_owned())?
         .map_err(|e| format!("{e:#}"))

@@ -24,9 +24,10 @@ DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_l
 
 ## Code map
 
-- `library.rs` storage and import. Children: `sync.rs` (favorites, queue, transfers), `provider.rs` (HTTP), `accounts.rs` (schedule, keyring), `organize.rs` (tags, notes, collections, backup, moves).
+- `library.rs` storage and import. Children: `sync.rs` (favorites, queue, transfers), `provider.rs` (HTTP for syncing), `remote.rs` (browsing, votes, favorites, comments, pools), `accounts.rs` (schedule, keyring), `organize.rs` (tags, notes, collections, backup, moves).
 - `engine.rs` background sync runs and `engine::with` for short database work. No GTK objects.
 - `main.rs` window and loading, `sidebar.rs`, `inspector.rs`, `grid.rs`, `viewer.rs`, `syncing.rs` (Downloads, Sync & accounts), `preferences.rs` (settings, theme, page), `widgets.rs` (icons, shared controls).
+- `online.rs` e621 pages. `metadata.rs` clipboard and the file metadata window.
 - `live.rs` rows added or changed while the library is open. `setup.rs` first steps for an empty stash. `embed.rs` tags as XMP in image files.
 - `scheduler.rs`, `cache.rs`, `media.rs` preview pipeline. Add schema changes as a new file in `migrations/`.
 
@@ -37,5 +38,5 @@ DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_l
 - Before any visible change, open the matching Compact PNG and read **Compact defaults** in the plan. Afterwards compare a 1200 × 820 test screenshot with it. Keep everything flat: solid fills, 1 px lines, 3 px corners, no shadows, gradients, pills or decorative motion. If the mockups do not cover something, reuse an existing control and ask.
 - Widgets stay on the GTK main thread. Accept previews only if library ID, revision and binding generation match and quality improves.
 - Media paths are relative. The live database stays local even for network media. Browsing works offline and after account removal.
-- Provider access is read-only and mocked in tests. Verify current e621 rules before live requests. Infer removals only after a complete full scan and keep files.
+- Syncing only reads from e621. Votes, favorites and comments in `remote.rs` are sent once, only after a click, and never retried. All provider access is mocked in tests. Verify current e621 rules before live requests. Infer removals only after a complete full scan and keep files.
 - API keys live only in Secret Service. Tests must not touch the user's keyring or settings.

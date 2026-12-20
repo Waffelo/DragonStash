@@ -4,7 +4,7 @@ use crate::widgets::*;
 use engine::Task;
 use library::{
     accounts::{Account, secrets},
-    sync::remote::{Blacklist, Comment, Listing, Online, PAGE, Pool, plain},
+    sync::remote::{Blacklist, Comment, Listing, Online, PAGE, PICTURE, Pool, plain, trim},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -25,23 +25,86 @@ const PLAY_LIMIT: usize = 200 << 20;
 pub struct Site {
     client: RefCell<Option<(String, Online)>>,
     blacklist: RefCell<Blacklist>,
-    textures: RefCell<HashMap<String, gdk::Texture>>,
+    textures: RefCell<Textures>,
+    /// Pictures still loading, by the widget that shows them.
+    loads: RefCell<HashMap<usize, glib::JoinHandle<()>>>,
     /// Posts in the stash, and posts asked for since the window opened.
     saved: RefCell<HashSet<i64>>,
     asked: RefCell<HashSet<i64>>,
     page: RefCell<Option<Rc<Browser>>>,
 }
+/// Decoded pictures in memory. The least recently shown ones leave first.
+#[derive(Default)]
+struct Textures {
+    map: HashMap<String, (gdk::Texture, u64)>,
+    clock: u64,
+    bytes: usize,
+}
+impl Textures {
+    const LIMIT: usize = 192 << 20;
+    fn size(t: &gdk::Texture) -> usize {
+        t.width() as usize * t.height() as usize * 4
+    }
+    fn get(&mut self, url: &str) -> Option<gdk::Texture> {
+        self.clock += 1;
+        let (t, used) = self.map.get_mut(url)?;
+        *used = self.clock;
+        Some(t.clone())
+    }
+    fn insert(&mut self, url: String, t: gdk::Texture) {
+        let size = Self::size(&t);
+        if size > Self::LIMIT / 2 {
+            return;
+        }
+        self.clock += 1;
+        if let Some((old, _)) = self.map.insert(url, (t, self.clock)) {
+            self.bytes -= Self::size(&old);
+        }
+        self.bytes += size;
+        while self.bytes > Self::LIMIT {
+            let oldest = self.map.iter().min_by_key(|(_, v)| v.1);
+            let Some(url) = oldest.map(|(url, _)| url.clone()) else {
+                break;
+            };
+            if let Some((t, _)) = self.map.remove(&url) {
+                self.bytes -= Self::size(&t);
+            }
+        }
+    }
+}
+/// One quality of a picture, and whether it is small enough to keep on disk.
+type Stage = (String, bool);
+/// From the smallest to the sharpest picture of a post.
+fn stages(l: &Listing) -> Vec<Stage> {
+    let mut all: Vec<Stage> = l.preview.iter().map(|u| (u.clone(), true)).collect();
+    all.extend(l.sample.iter().map(|u| (u.clone(), true)));
+    let pixels = l.size.0.saturating_mul(l.size.1);
+    if moving(l).is_none() && l.post.bytes() <= PICTURE as u64 && pixels <= 40_000_000 {
+        all.push((l.post.url().to_owned(), false));
+    }
+    // Small files are their own sample.
+    let mut seen = HashSet::new();
+    all.retain(|(url, _)| seen.insert(url.clone()));
+    all
+}
+/// Room on disk for previews and samples.
+const DISK: u64 = 256 << 20;
+
 struct Browser {
     feed: Feed,
     account: String,
-    entry: gtk::SearchEntry,
+    query: RefCell<String>,
     order: gtk::DropDown,
-    /// Title and download button of an open pool.
-    pool_bar: gtk::Box,
+    /// Title row, hidden while a post is open.
+    head: gtk::Box,
+    title: gtk::Label,
+    count: gtk::Label,
+    save_pool: gtk::Button,
+    grid: gtk::GridView,
     stack: gtk::Stack,
     store: gio::ListStore,
     scroll: gtk::ScrolledWindow,
-    foot: gtk::Label,
+    status: RefCell<String>,
     message: gtk::Label,
     action: gtk::Button,
     pools: gtk::Box,
@@ -57,6 +120,7 @@ struct Browser {
 struct Detail {
     at: u32,
     id: i64,
+    panel: gtk::Box,
     side: gtk::Box,
     picture: gtk::Picture,
     play: gtk::Button,
@@ -70,11 +134,136 @@ fn row_at(store: &gio::ListStore, at: u32) -> Option<Listing> {
     let row = o.borrow::<Listing>().clone();
     Some(row)
 }
+/// Badge of a post that moves.
+fn moving(l: &Listing) -> Option<&'static str> {
+    match library::kind(std::path::Path::new(l.post.url())) {
+        library::Kind::Image => None,
+        library::Kind::Gif => Some("GIF"),
+        library::Kind::Video => Some("▷"),
+    }
+}
+/// A folding part of the inspector, with the same title bar as its tags.
+fn fold(parent: &gtk::Box, title: &str, count: usize, body: &impl IsA<gtk::Widget>) {
+    let head = search::group_head(title, count);
+    head.set_active(true);
+    let w = body.clone().upcast::<gtk::Widget>();
+    head.connect_toggled(move |h| w.set_visible(h.is_active()));
+    parent.append(&head);
+    parent.append(body);
+}
+fn fact(facts: &gtk::Box, name: &str, value: &str) -> gtk::Box {
+    let r = hbox(4);
+    r.append(&label(name, &["subtle"]));
+    let v = label(value, &[]);
+    v.set_hexpand(true);
+    v.set_xalign(1.);
+    v.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    r.append(&v);
+    facts.append(&r);
+    r
+}
 fn button(text: &str) -> gtk::Button {
     gtk::Button::with_label(text)
 }
 
+impl Feed {
+    fn title(self) -> &'static str {
+        match self {
+            Feed::Browse => "Browse",
+            Feed::Favorites => "Starred",
+            Feed::Pools => "Browse pools",
+        }
+    }
+}
+impl Browser {
+    fn set_status(&self, text: &str) {
+        self.status.replace(text.into());
+    }
+    fn name(&self) -> String {
+        let pool = self.pool.borrow();
+        pool.as_ref()
+            .map_or_else(|| self.feed.title().to_owned(), Pool::title)
+    }
+}
+
 impl Explorer {
+    /// What the window around the page has to show: whether a post is open,
+    /// where Back leads, and the title.
+    pub fn online_chrome(&self) -> Option<(bool, Option<String>, String)> {
+        let Page::Online(_) = self.page.get() else {
+            return None;
+        };
+        let b = self.browser()?;
+        let open = b.open.borrow();
+        if let Some(d) = open.as_ref() {
+            let on = self.get::<gtk::ToggleButton>("details_toggle").is_active();
+            d.panel.set_visible(on);
+            return Some((true, Some(b.name()), format!("#{}", d.id)));
+        }
+        let back = b.pool.borrow().as_ref().map(|_| b.feed.title().to_owned());
+        Some((false, back, String::new()))
+    }
+    pub fn online_status(&self) -> String {
+        let Some(b) = self.browser() else {
+            return String::new();
+        };
+        if let Some(d) = b.open.borrow().as_ref() {
+            let of = thousands(b.store.n_items() as usize);
+            return format!("{} of {of}", thousands(d.at as usize + 1));
+        }
+        b.status.borrow().clone()
+    }
+    /// One step back inside the e621 pages. False if there is none.
+    pub fn online_back(&self) -> bool {
+        if self.online_chrome().is_none_or(|c| c.1.is_none()) {
+            return false;
+        }
+        let Some(b) = self.browser() else {
+            return false;
+        };
+        if b.open.borrow().is_some() {
+            self.close_post();
+        } else {
+            self.close_pool(&b);
+            self.online_more(&b, true);
+        }
+        true
+    }
+    pub fn reload_online(&self) -> bool {
+        let Page::Online(_) = self.page.get() else {
+            return false;
+        };
+        if let Some(b) = self.browser() {
+            self.online_more(&b, true);
+        }
+        true
+    }
+    pub fn install_online(&self) {
+        let entry = self.get::<gtk::SearchEntry>("online_search");
+        if let Some(image) = entry.first_child().and_downcast::<gtk::Image>() {
+            image.set_visible(false);
+        }
+        let glass = icon("search");
+        glass.set_margin_start(9);
+        glass.set_margin_end(5);
+        self.get::<gtk::Box>("online_box").prepend(&glass);
+        entry.set_tooltip_text(Some("Press Enter to search"));
+        let s = self.clone();
+        entry.connect_activate(move |e| {
+            if let Some(b) = s.browser() {
+                b.query.replace(e.text().trim().to_owned());
+                s.close_pool(&b);
+                s.online_more(&b, true);
+            }
+        });
+    }
+    fn fit_online(&self, b: &Browser) {
+        let c = self.settings.borrow();
+        let n = ((b.scroll.width() - 14) / (c.tile + c.gap)).clamp(1, 40) as u32;
+        if b.scroll.width() > 0 && b.grid.max_columns() != n {
+            b.grid.set_max_columns(n);
+        }
+    }
     fn remote_account(&self) -> Option<Account> {
         self.groups
             .borrow()
@@ -122,13 +311,21 @@ impl Explorer {
     }
     pub fn show_online(&self, feed: Feed) {
         self.count_saved();
+        let entry = self.get::<gtk::SearchEntry>("online_search");
+        entry.set_placeholder_text(Some(match feed {
+            Feed::Browse => "Search e621 tags",
+            Feed::Favorites => "Search your e621 favorites",
+            Feed::Pools => "Search pools by name",
+        }));
         let account = self.remote_account().map(|a| a.name).unwrap_or_default();
         if let Some(b) = self.browser()
             && b.feed == feed
             && b.account == account
         {
+            entry.set_text(&b.query.borrow());
             return self.refresh_online();
         }
+        entry.set_text("");
         self.close_post();
         let b = self.build_browser(feed, account.clone());
         self.site.page.replace(Some(b.clone()));
@@ -147,35 +344,32 @@ impl Explorer {
         clear(&root);
         let head = hbox(8);
         head.add_css_class("library-head");
-        let title = label(
-            match feed {
-                Feed::Browse => "Browse e621",
-                Feed::Favorites => "Favorites on e621",
-                Feed::Pools => "Pools on e621",
-            },
-            &["library-title"],
-        );
+        let title = label(feed.title(), &["library-title"]);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         head.append(&title);
-        let entry = gtk::SearchEntry::builder()
-            .hexpand(true)
-            .placeholder_text(match feed {
-                Feed::Pools => "Pool name",
-                _ => "Search e621 tags, for example dragon rating:s",
-            })
-            .tooltip_text("Press Enter to search")
-            .build();
-        entry.update_property(&[gtk::accessible::Property::Label("Search e621")]);
-        head.append(&entry);
-        let order = gtk::DropDown::from_strings(&["Newest", "Score", "Favorites", "Random"]);
+        let count = label("", &["subtle"]);
+        head.append(&count);
+        head.append(&gtk::Box::builder().hexpand(true).build());
+        let save_pool = button("Download pool");
+        save_pool.set_valign(gtk::Align::Center);
+        save_pool.set_visible(false);
+        head.append(&save_pool);
+        let sort = icon("sort");
+        sort.set_visible(feed != Feed::Pools);
+        head.append(&sort);
+        let order = gtk::DropDown::from_strings(&[
+            "Newest first",
+            "Highest score",
+            "Most favorites",
+            "Random",
+        ]);
+        order.set_width_request(130);
+        order.set_valign(gtk::Align::Center);
         order.set_tooltip_text(Some("Sort order"));
         order.update_property(&[gtk::accessible::Property::Label("Sort order")]);
         order.set_visible(feed != Feed::Pools);
         head.append(&order);
         root.append(&head);
-        let pool_bar = hbox(8);
-        pool_bar.add_css_class("library-head");
-        pool_bar.set_visible(false);
-        root.append(&pool_bar);
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let grid = gtk::GridView::builder()
@@ -194,10 +388,6 @@ impl Explorer {
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
-        let foot = label("", &["subtle", "online-foot"]);
-        let posts = vbox(0);
-        posts.append(&scroll);
-        posts.append(&foot);
 
         let empty = vbox(12);
         empty.set_valign(gtk::Align::Center);
@@ -213,8 +403,12 @@ impl Explorer {
         empty.append(&action);
         let pools = vbox(0);
         pools.add_css_class("settings");
+        pools.set_valign(gtk::Align::Start);
+        let pool_body = vbox(0);
+        pool_body.add_css_class("pool-list");
+        pool_body.append(&pools);
         let pool_page = gtk::ScrolledWindow::builder()
-            .child(&pools)
+            .child(&pool_body)
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
@@ -222,7 +416,7 @@ impl Explorer {
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
         stack.set_hhomogeneous(false);
-        stack.add_named(&posts, Some("posts"));
+        stack.add_named(&scroll, Some("posts"));
         stack.add_named(&empty, Some("message"));
         stack.add_named(&pool_page, Some("pools"));
         stack.add_named(&detail, Some("detail"));
@@ -231,13 +425,17 @@ impl Explorer {
         let b = Rc::new(Browser {
             feed,
             account,
-            entry: entry.clone(),
+            query: Default::default(),
             order: order.clone(),
-            pool_bar,
+            head,
+            title,
+            count,
+            save_pool: save_pool.clone(),
+            grid: grid.clone(),
             stack,
             store,
             scroll: scroll.clone(),
-            foot,
+            status: Default::default(),
             message,
             action: action.clone(),
             pools,
@@ -259,9 +457,14 @@ impl Explorer {
                 }
             }
         };
-        let f = again.clone();
-        entry.connect_activate(move |_| f());
         order.connect_selected_notify(move |_| again());
+        let (s, weak) = (self.clone(), Rc::downgrade(&b));
+        save_pool.connect_clicked(move |_| {
+            let pool = weak.upgrade().and_then(|b| b.pool.borrow().clone());
+            if let Some(p) = pool {
+                s.confirm_pool(p);
+            }
+        });
         let (s, weak) = (self.clone(), Rc::downgrade(&b));
         action.connect_clicked(move |_| {
             if s.remote_account().is_none() {
@@ -277,6 +480,7 @@ impl Explorer {
             let (s, weak) = (self.clone(), Rc::downgrade(&b));
             adj.connect_local(signal, false, move |_| {
                 if let Some(b) = weak.upgrade() {
+                    s.fit_online(&b);
                     let a = b.scroll.vadjustment();
                     let near = a.value() + a.page_size() * 2. > a.upper();
                     if near && b.store.n_items() > 0 && b.scroll.is_mapped() {
@@ -306,21 +510,27 @@ impl Explorer {
             b.hidden.set(0);
             b.store.remove_all();
             clear(&b.pools);
+            b.count.set_label("");
+            b.title.set_label(&b.name());
+            b.save_pool.set_visible(b.pool.borrow().is_some());
+            self.chrome();
             self.online_message(b, "Loading…", "");
         }
         if b.busy.get() || b.end.get() {
             return;
         }
         b.busy.set(true);
-        b.foot.set_label("Loading…");
+        b.set_status("Loading…");
+        self.show_status();
         let (s, b, serial) = (self.clone(), b.clone(), b.serial.get());
         glib::spawn_future_local(async move {
             // A newer search replaced this one before it was sent.
             if b.serial.get() != serial {
                 return;
             }
+            gio::spawn_blocking(|| trim(&Self::online_dir(), DISK));
             let page = b.page.get() + 1;
-            let mut text = b.entry.text().trim().to_owned();
+            let mut text = b.query.borrow().clone();
             let pool = b.pool.borrow().clone();
             let listing_pools = b.feed == Feed::Pools && pool.is_none();
             if !listing_pools && pool.is_none() {
@@ -361,7 +571,8 @@ impl Explorer {
                 Err(e) => {
                     // Stop here until the user asks again.
                     b.end.set(true);
-                    b.foot.set_label(&e);
+                    b.set_status(&e);
+                    s.show_status();
                     if page == 1 {
                         s.online_message(&b, &e, "Try again");
                     }
@@ -404,11 +615,24 @@ impl Explorer {
             n => format!("   ·   {} hidden by your e621 blacklist", thousands(n)),
         };
         let n = b.store.n_items() as usize;
-        b.foot.set_label(&format!("{} posts{hidden}", thousands(n)));
+        let listing = b.pools.first_child().is_some() && b.pool.borrow().is_none();
+        if listing {
+            let n = b.pools.observe_children().n_items() as usize;
+            b.count.set_label(&format!(
+                "{} pool{}",
+                thousands(n),
+                if n == 1 { "" } else { "s" }
+            ));
+            b.set_status("");
+        } else {
+            b.count.set_label(&format!("{} posts", thousands(n)));
+            b.set_status(hidden.trim_start_matches([' ', '·']));
+        }
+        self.show_status();
         if b.open.borrow().is_some() {
             return;
         }
-        if b.pools.first_child().is_some() && b.pool.borrow().is_none() {
+        if listing {
             b.stack.set_visible_child_name("pools");
             if !end && b.page.get() < 2 {
                 self.online_more(b, false);
@@ -427,7 +651,12 @@ impl Explorer {
         let tile = self.settings.borrow().tile;
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(move |_, obj| {
-            let (frame, picture) = thumb(tile);
+            let frame = gtk::Overlay::new();
+            frame.set_size_request(tile, tile);
+            frame.set_overflow(gtk::Overflow::Hidden);
+            let picture = gtk::Picture::new();
+            picture.set_content_fit(gtk::ContentFit::Cover);
+            frame.add_overlay(&picture);
             let badge = label("", &["duration"]);
             badge.set_halign(gtk::Align::End);
             badge.set_valign(gtk::Align::End);
@@ -436,7 +665,6 @@ impl Explorer {
             state.set_halign(gtk::Align::Start);
             state.set_valign(gtk::Align::Start);
             frame.add_overlay(&state);
-            picture.set_hexpand(true);
             obj.downcast_ref::<gtk::ListItem>()
                 .unwrap()
                 .set_child(Some(&frame));
@@ -450,27 +678,25 @@ impl Explorer {
             let picture: gtk::Picture = frame.first_child().and_downcast().unwrap();
             let badge: gtk::Label = picture.next_sibling().and_downcast().unwrap();
             let state: gtk::Label = badge.next_sibling().and_downcast().unwrap();
-            let kind = library::kind(std::path::Path::new(l.post.url()));
-            badge.set_visible(kind != library::Kind::Image);
-            badge.set_label(if kind == library::Kind::Gif {
-                "GIF"
-            } else {
-                "▷"
-            });
+            let text = moving(&l);
+            badge.set_visible(text.is_some());
+            badge.set_label(text.unwrap_or_default());
             let text = s.online_state(&l);
             state.set_visible(!text.is_empty());
             state.set_label(text);
             li.set_accessible_label(&format!("Post {}", l.post.id()));
-            s.online_picture(l.preview.clone(), l.post.rating(), &picture);
+            let preview = stages(&l).into_iter().take(1).collect();
+            s.online_picture(preview, l.post.rating(), &picture, false, vec![]);
         });
-        factory.connect_unbind(|_, obj| {
+        let s = self.clone();
+        factory.connect_unbind(move |_, obj| {
             let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
             if let Some(p) = li
                 .child()
                 .and_then(|f| f.first_child())
                 .and_downcast::<gtk::Picture>()
             {
-                p.set_widget_name("");
+                s.stop_picture(&p);
                 p.set_paintable(gdk::Paintable::NONE);
             }
         });
@@ -488,8 +714,16 @@ impl Explorer {
             ""
         }
     }
-    /// Fill a picture from the file server unless it was reused meanwhile.
-    fn online_picture(&self, url: Option<String>, rating: &str, picture: &gtk::Picture) {
+    /// Show the best stage in memory at once and sharpen it step by step.
+    /// `ahead` is loaded afterwards without being shown.
+    fn online_picture(
+        &self,
+        stages: Vec<Stage>,
+        rating: &str,
+        picture: &gtk::Picture,
+        front: bool,
+        ahead: Vec<Stage>,
+    ) {
         let blur = match self.settings.borrow().blur {
             0 => false,
             1 => rating != "s",
@@ -501,40 +735,109 @@ impl Explorer {
             picture.remove_css_class("blurred");
         }
         picture.remove_css_class("fade-in");
-        let Some(url) = url else { return };
-        picture.set_widget_name(&url);
-        if let Some(t) = self.site.textures.borrow().get(&url) {
-            return picture.set_paintable(Some(t));
+        self.stop_picture(picture);
+        let known = {
+            let mut textures = self.site.textures.borrow_mut();
+            let found = stages.iter().enumerate().rev();
+            found
+                .filter_map(|(i, (url, _))| Some((i, textures.get(url)?)))
+                .next()
+        };
+        let from = match known {
+            Some((i, t)) => {
+                picture.set_paintable(Some(&t));
+                i + 1
+            }
+            None => 0,
+        };
+        let frame = picture.parent();
+        if from == 0
+            && let Some(f) = &frame
+        {
+            f.add_css_class("loading");
         }
+        let key = picture.as_ptr() as usize;
         let (s, picture) = (self.clone(), picture.clone());
-        glib::spawn_future_local(async move {
-            // Tiles that only fly past are never requested.
-            glib::timeout_future(Duration::from_millis(120)).await;
-            if picture.widget_name() != url {
-                return;
+        let load = glib::spawn_future_local(async move {
+            if !front && from == 0 {
+                // Tiles that only fly past are never requested.
+                glib::timeout_future(Duration::from_millis(60)).await;
             }
-            let Ok(client) = s.online().await else { return };
-            let from = url.clone();
-            let Ok(data) = engine::net(async move { client.media(&from, 32 << 20).await }).await
-            else {
-                return;
-            };
-            let texture = gio::spawn_blocking(move || {
-                gdk::Texture::from_bytes(&glib::Bytes::from_owned(data))
-            })
-            .await;
-            if let Ok(Ok(t)) = texture {
-                let mut known = s.site.textures.borrow_mut();
-                if known.len() > 400 {
-                    known.clear();
+            let mut empty = from == 0;
+            for (url, keep) in stages.into_iter().skip(from) {
+                // A failed stage leaves the one before it on screen.
+                let Some(t) = s.fetch_picture(&url, front, keep).await else {
+                    continue;
+                };
+                if picture.root().is_none() {
+                    break;
                 }
-                known.insert(url.clone(), t.clone());
-                drop(known);
-                if picture.widget_name() == url {
-                    picture.set_paintable(Some(&t));
+                picture.set_paintable(Some(&t));
+                if std::mem::take(&mut empty) {
                     picture.add_css_class("fade-in");
+                    if let Some(f) = picture.parent() {
+                        f.remove_css_class("loading");
+                    }
                 }
             }
+            if let Some(f) = picture.parent() {
+                f.remove_css_class("loading");
+            }
+            // Stepping on cancels this together with the rest.
+            for (url, keep) in ahead {
+                s.fetch_picture(&url, false, keep).await;
+            }
+            s.site.loads.borrow_mut().remove(&key);
+        });
+        self.site.loads.borrow_mut().insert(key, load);
+    }
+    /// Cancel what is still loading for this widget.
+    fn stop_picture(&self, picture: &gtk::Picture) {
+        let load = self
+            .site
+            .loads
+            .borrow_mut()
+            .remove(&(picture.as_ptr() as usize));
+        if let Some(load) = load {
+            load.abort();
+        }
+        if let Some(f) = picture.parent() {
+            f.remove_css_class("loading");
+        }
+    }
+    async fn fetch_picture(&self, url: &str, front: bool, keep: bool) -> Option<gdk::Texture> {
+        if let Some(t) = self.site.textures.borrow_mut().get(url) {
+            return Some(t);
+        }
+        let client = self.online().await.ok()?;
+        let store = (keep && self.settings.borrow().disk_cache).then(Self::online_dir);
+        let from = url.to_owned();
+        let data = engine::net(async move { client.picture(&from, front, store).await })
+            .await
+            .ok()?;
+        let texture =
+            gio::spawn_blocking(move || gdk::Texture::from_bytes(&glib::Bytes::from_owned(data)))
+                .await
+                .ok()?
+                .ok()?;
+        self.site
+            .textures
+            .borrow_mut()
+            .insert(url.to_owned(), texture.clone());
+        Some(texture)
+    }
+    fn online_dir() -> PathBuf {
+        if cfg!(test) {
+            return std::env::temp_dir()
+                .join(format!("dragonstash-test-{}/online", std::process::id()));
+        }
+        glib::user_cache_dir().join("dragonstash/online")
+    }
+    /// Forget every stored picture from e621.
+    pub fn clear_online(&self) {
+        self.site.textures.take();
+        gio::spawn_blocking(|| {
+            let _ = std::fs::remove_dir_all(Self::online_dir());
         });
     }
 
@@ -557,46 +860,25 @@ impl Explorer {
         r
     }
     fn open_pool(&self, b: &Rc<Browser>, pool: Pool) {
-        clear(&b.pool_bar);
-        let back = button("Back");
-        let (s, weak) = (self.clone(), Rc::downgrade(b));
-        back.connect_clicked(move |_| {
-            if let Some(b) = weak.upgrade() {
-                s.close_pool(&b);
-                s.online_more(&b, true);
-            }
-        });
-        b.pool_bar.append(&back);
-        let title = label(&pool.title(), &["heading"]);
-        title.set_hexpand(true);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        b.pool_bar.append(&title);
-        let save = button("Download pool");
-        let (s, p) = (self.clone(), pool.clone());
-        save.connect_clicked(move |_| {
-            let (s, p) = (s.clone(), p.clone());
-            confirm(
-                &s.get::<adw::ApplicationWindow>("window"),
-                &format!("Download “{}”?", p.title()),
-                &format!(
-                    "{} posts are added to your stash and can be read in order under Pools.",
-                    thousands(p.post_ids.len())
-                ),
-                "Download",
-                {
-                    let s = s.clone();
-                    move || s.save_pool(p.clone())
-                },
-            );
-        });
-        b.pool_bar.append(&save);
-        b.pool_bar.set_visible(true);
         b.pool.replace(Some(pool));
         self.online_more(b, true);
     }
+    fn confirm_pool(&self, p: Pool) {
+        let s = self.clone();
+        confirm(
+            &self.get::<adw::ApplicationWindow>("window"),
+            &format!("Download “{}”?", p.title()),
+            &format!(
+                "{} posts are added to your stash and can be read in order under Pools.",
+                thousands(p.post_ids.len())
+            ),
+            "Download",
+            move || s.save_pool(p.clone()),
+        );
+    }
     fn close_pool(&self, b: &Browser) {
         b.pool.take();
-        b.pool_bar.set_visible(false);
+        b.save_pool.set_visible(false);
     }
     fn save_pool(&self, pool: Pool) {
         let s = self.clone();
@@ -703,12 +985,23 @@ impl Explorer {
         self.refresh_online();
     }
 
+    /// Stop playback and loading. True if a post was open.
+    fn leave_post(&self, b: &Browser) -> bool {
+        let open = b.open.take();
+        if let Some(d) = &open {
+            self.stop_picture(&d.picture);
+        }
+        open.is_some()
+    }
     /// Stop playback and return to the grid.
     pub fn close_post(&self) {
         let Some(b) = self.browser() else { return };
-        if b.open.take().is_some() {
+        if self.leave_post(&b) {
             clear(&b.detail);
+            b.head.set_visible(true);
             b.stack.set_visible_child_name("posts");
+            self.chrome();
+            self.show_status();
         }
     }
     fn step_post(&self, by: i32) {
@@ -728,7 +1021,7 @@ impl Explorer {
         let Some(l) = row_at(&b.store, at) else {
             return;
         };
-        b.open.take();
+        self.leave_post(&b);
         clear(&b.detail);
         let left = vbox(0);
         left.add_css_class("viewer");
@@ -761,26 +1054,33 @@ impl Explorer {
             over.add_overlay(&step);
         }
         left.append(&over);
+        left.append(&self.online_film(&b, at));
         b.detail.append(&left);
 
         let panel = vbox(0);
         panel.add_css_class("panel");
         panel.add_css_class("inspector");
         panel.set_width_request(280);
-        let head = hbox(8);
+        let head = hbox(4);
         head.add_css_class("inspector-head");
-        let back = button("Back to posts");
-        back.add_css_class("flat");
-        back.set_valign(gtk::Align::Center);
-        let s = self.clone();
-        back.connect_clicked(move |_| s.close_post());
-        head.append(&back);
+        let title = label("Inspector", &["heading"]);
+        title.set_hexpand(true);
+        head.append(&title);
+        let more = icon_button("more", "More actions");
+        more.set_valign(gtk::Align::Center);
+        let (s, weak) = (self.clone(), Rc::downgrade(&b));
+        more.connect_clicked(move |w| {
+            let row = weak.upgrade().and_then(|b| row_at(&b.store, at));
+            if let Some(l) = row {
+                popup(w, s.post_menu(&l));
+            }
+        });
+        head.append(&more);
         panel.append(&head);
-        let body = vbox(10);
-        body.add_css_class("inspector-body");
-        let side = vbox(8);
+        let body = vbox(0);
+        let side = vbox(0);
         body.append(&side);
-        let talk = vbox(8);
+        let talk = vbox(0);
         body.append(&talk);
         panel.append(
             &gtk::ScrolledWindow::builder()
@@ -792,32 +1092,130 @@ impl Explorer {
         b.detail.append(&panel);
         self.fill_post(&b, &side, &l);
         self.show_comments(&talk, l.post.id());
-        self.online_picture(
-            l.sample.clone().or(l.preview.clone()),
-            l.post.rating(),
-            &picture,
-        );
+        // The next posts and the last one open without waiting.
+        let near = [at.checked_add(1), at.checked_add(2), at.checked_sub(1)];
+        let ahead = near
+            .into_iter()
+            .flatten()
+            .filter_map(|i| row_at(&b.store, i))
+            .flat_map(|l| stages(&l).into_iter().filter(|s| s.1).take(2))
+            .collect();
+        self.online_picture(stages(&l), l.post.rating(), &picture, true, ahead);
         b.open.replace(Some(Detail {
             at,
             id: l.post.id(),
+            panel,
             side,
             picture,
             play,
             player: None,
             _file: None,
         }));
+        b.head.set_visible(false);
         b.stack.set_visible_child_name("detail");
+        self.chrome();
+        self.show_status();
     }
 
+    /// Neighbors of the open post, like the filmstrip of the local viewer.
+    fn online_film(&self, b: &Rc<Browser>, at: u32) -> gtk::ScrolledWindow {
+        let film = hbox(4);
+        film.set_halign(gtk::Align::Center);
+        let window = self.get::<adw::ApplicationWindow>("window");
+        let count = ((window.width() - 280) / 82).clamp(5, 24) as u32;
+        let n = b.store.n_items();
+        let first = at.saturating_sub(count / 2).min(n.saturating_sub(count));
+        for i in first..(first + count).min(n) {
+            let Some(l) = row_at(&b.store, i) else { break };
+            let (frame, picture) = thumb(78);
+            if let Some(text) = moving(&l) {
+                let badge = label(text, &["duration"]);
+                badge.set_halign(gtk::Align::End);
+                badge.set_valign(gtk::Align::End);
+                frame.add_overlay(&badge);
+            }
+            let preview = stages(&l).into_iter().take(1).collect();
+            self.online_picture(preview, l.post.rating(), &picture, false, vec![]);
+            let one = gtk::Button::builder()
+                .child(&frame)
+                .tooltip_text(format!("Post {}", l.post.id()))
+                .build();
+            let name = format!("Post {}", l.post.id());
+            one.update_property(&[gtk::accessible::Property::Label(&name)]);
+            if i == at {
+                one.add_css_class("current");
+            }
+            let s = self.clone();
+            one.connect_clicked(move |_| s.open_post_at(i));
+            film.append(&one);
+        }
+        gtk::ScrolledWindow::builder()
+            .child(&film)
+            .css_classes(["film"])
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .build()
+    }
+    fn post_menu(&self, l: &Listing) -> Vec<Choice> {
+        let (s, id) = (self.clone(), l.post.id());
+        let mut menu: Vec<Choice> = vec![(
+            "external",
+            "View post in browser".into(),
+            Box::new(move || s.view_online(id)),
+        )];
+        for pool in l.pools.iter().copied() {
+            let s = self.clone();
+            menu.push((
+                "list",
+                format!("Open pool #{pool}"),
+                Box::new(move || s.find_pool(pool)),
+            ));
+        }
+        menu
+    }
+    fn view_online(&self, id: i64) {
+        gtk::UriLauncher::new(&format!("https://e621.net/posts/{id}")).launch(
+            Some(&self.get::<adw::ApplicationWindow>("window")),
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
     /// Facts, actions and tags of the open post.
     fn fill_post(&self, b: &Rc<Browser>, side: &gtk::Box, l: &Listing) {
         clear(side);
         let id = l.post.id();
+        let top = vbox(8);
+        top.add_css_class("inspector-body");
+        side.append(&top);
+        let line = hbox(6);
         let title = label(&format!("#{id}"), &["post-title"]);
         title.set_selectable(true);
-        side.append(&title);
+        line.append(&title);
+        let external = icon_button("external", "View post in browser");
+        let s = self.clone();
+        external.connect_clicked(move |_| s.view_online(id));
+        line.append(&external);
+        line.append(&gtk::Box::builder().hexpand(true).build());
+        let on = l.favorited;
+        let star = gtk::ToggleButton::builder().active(on).build();
+        star.add_css_class("flat");
+        star.add_css_class("star");
+        if on {
+            set_icon(&star, "heart-filled", "Remove from e621 favorites");
+        } else {
+            set_icon(&star, "heart", "Add to e621 favorites");
+        }
+        let (s, weak) = (self.clone(), Rc::downgrade(b));
+        star.connect_clicked(move |v| {
+            v.set_sensitive(false);
+            if let Some(b) = weak.upgrade() {
+                s.favorite_online(&b, id, !on);
+            }
+        });
+        line.append(&star);
+        top.append(&line);
         let ext = l.post.url().rsplit('.').next().unwrap_or_default();
-        side.append(&label(
+        top.append(&label(
             &format!(
                 "{}   ·   {} × {}   ·   {}",
                 ext.to_uppercase(),
@@ -832,80 +1230,34 @@ impl Explorer {
             "q" => "Questionable",
             _ => "Explicit",
         };
-        for (k, v) in [
-            ("Uploader", l.uploader.as_str()),
-            ("Posted", l.post.date()),
-            ("Rating", rating),
-            ("Score", &format!("{:+}", l.up + l.down)),
-            ("Favorites", &thousands(l.favorites.max(0) as usize)),
-        ] {
-            let r = hbox(12);
-            r.append(&label(k, &["subtle"]));
-            let v = label(v, &[]);
-            v.set_hexpand(true);
-            v.set_xalign(1.);
-            v.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            r.append(&v);
-            side.append(&r);
-        }
-        let votes = hbox(8);
-        votes.set_homogeneous(true);
-        for (score, text, count) in [(1, "Upvote", l.up), (-1, "Downvote", -l.down)] {
-            let on = l.vote == score;
-            let v = gtk::ToggleButton::with_label(&format!("{text} {count}"));
-            v.set_active(on);
+        fact(&top, "Uploader", &l.uploader);
+        fact(&top, "Posted", l.post.date());
+        fact(&top, "Rating", rating);
+        fact(&top, "Favorites", &thousands(l.favorites.max(0) as usize));
+        let score = fact(&top, "Score", &format!("{:+}", l.up + l.down));
+        for (value, name, text) in [(1, "up", "Upvote"), (-1, "down", "Downvote")] {
+            let on = l.vote == value;
+            let v = gtk::ToggleButton::builder().active(on).build();
+            v.add_css_class("flat");
+            v.add_css_class("accent-toggle");
+            let tip = if on {
+                "Remove vote".into()
+            } else {
+                text.to_owned()
+            };
+            set_icon(&v, name, &tip);
             let (s, weak) = (self.clone(), Rc::downgrade(b));
-            let (next, old) = (if on { 0 } else { score }, l.vote);
+            let (next, old) = (if on { 0 } else { value }, l.vote);
             v.connect_clicked(move |v| {
                 v.set_sensitive(false);
-                let Some(b) = weak.upgrade() else { return };
-                s.ask_online(
-                    &b,
-                    move |c: Online| async move { c.vote(id, next).await },
-                    move |s, b| {
-                        s.change_post(b, id, |l| {
-                            l.up += (next == 1) as i64 - (old == 1) as i64;
-                            l.down -= (next == -1) as i64 - (old == -1) as i64;
-                            l.vote = next;
-                        });
-                    },
-                );
+                if let Some(b) = weak.upgrade() {
+                    s.vote_online(&b, id, old, next);
+                }
             });
-            votes.append(&v);
+            score.append(&v);
         }
-        side.append(&votes);
-        let keep = hbox(8);
-        keep.set_homogeneous(true);
-        let on = l.favorited;
-        let star = button(if on { "Unfavorite" } else { "Favorite" });
-        star.set_tooltip_text(Some(if on {
-            "Removes it from your e621 favorites. Files in your stash stay."
-        } else {
-            "Adds it to your e621 favorites. The next sync downloads it."
-        }));
-        let (s, weak) = (self.clone(), Rc::downgrade(b));
-        star.connect_clicked(move |v| {
-            v.set_sensitive(false);
-            let Some(b) = weak.upgrade() else { return };
-            s.ask_online(
-                &b,
-                move |c: Online| async move { c.favorite(id, !on).await },
-                move |s, b| {
-                    s.change_post(b, id, |l| {
-                        l.favorited = !on;
-                        l.favorites += if on { -1 } else { 1 };
-                    });
-                    let root = s.root.borrow().clone();
-                    let account = b.account.clone();
-                    if let Some(root) = root {
-                        glib::spawn_future_local(engine::with(root, async move |db| {
-                            db.mark_favorite(&account, id, !on).await
-                        }));
-                    }
-                },
-            );
-        });
-        keep.append(&star);
+        let buttons = hbox(8);
+        buttons.set_homogeneous(true);
         let state = self.online_state(l);
         let waiting = state == "In stash" || state == "Queued";
         let save = button(if waiting { state } else { "Download" });
@@ -915,65 +1267,88 @@ impl Explorer {
             v.set_sensitive(false);
             s.save_posts(vec![row.clone()], None);
         });
-        keep.append(&save);
-        side.append(&keep);
-        let web = button("View on e621");
+        buttons.append(&save);
+        let web = button("View post");
         let s = self.clone();
-        web.connect_clicked(move |_| {
-            gtk::UriLauncher::new(&format!("https://e621.net/posts/{id}")).launch(
-                Some(&s.get::<adw::ApplicationWindow>("window")),
-                gio::Cancellable::NONE,
-                |_| {},
-            );
-        });
-        side.append(&web);
-        for pool in l.pools.iter().copied() {
-            let open = button(&format!("Open pool #{pool}"));
-            let s = self.clone();
-            open.connect_clicked(move |_| s.find_pool(pool));
-            side.append(&open);
-        }
-        if !l.description.trim().is_empty() {
-            side.append(&label("Description", &["nav-title"]));
-            let text = label(&plain(&l.description), &[]);
-            text.set_wrap(true);
-            text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-            text.set_selectable(true);
-            side.append(&text);
-        }
+        web.connect_clicked(move |_| s.view_online(id));
+        buttons.append(&web);
+        top.append(&buttons);
+
         for group in search::GROUPS {
             let Some(names) = l.post.tags().get(group).filter(|n| !n.is_empty()) else {
                 continue;
             };
-            side.append(&label(
-                &(group[..1].to_uppercase() + &group[1..]),
-                &["nav-title"],
-            ));
             let wrap = adw::WrapBox::builder()
                 .child_spacing(5)
                 .line_spacing(5)
+                .css_classes(["tag-wrap"])
                 .build();
             for name in names {
-                let chip = button(name);
+                let chip = hbox(0);
                 search::chip_class(&chip, group);
-                chip.set_tooltip_text(Some(&format!("Search e621 for {name}")));
+                let find = gtk::Button::builder()
+                    .child(&search::chip_label(name))
+                    .tooltip_text(format!("Search e621 for {name}"))
+                    .css_classes(["flat"])
+                    .build();
                 let (s, name) = (self.clone(), name.clone());
-                chip.connect_clicked(move |_| s.search_online(&name));
+                find.connect_clicked(move |_| s.search_online(&name));
+                chip.append(&find);
                 wrap.append(&chip);
             }
-            side.append(&wrap);
+            let title = group[..1].to_uppercase() + &group[1..];
+            fold(side, &title, names.len(), &wrap);
         }
+        if !l.description.trim().is_empty() {
+            let text = label(&plain(&l.description), &["inspector-body"]);
+            text.set_wrap(true);
+            text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            text.set_selectable(true);
+            fold(side, "Description", 0, &text);
+        }
+    }
+    fn vote_online(&self, b: &Rc<Browser>, id: i64, old: i64, next: i64) {
+        self.ask_online(
+            b,
+            move |c: Online| async move { c.vote(id, next).await },
+            move |s, b| {
+                s.change_post(b, id, |l| {
+                    l.up += (next == 1) as i64 - (old == 1) as i64;
+                    l.down -= (next == -1) as i64 - (old == -1) as i64;
+                    l.vote = next;
+                });
+            },
+        );
+    }
+    fn favorite_online(&self, b: &Rc<Browser>, id: i64, on: bool) {
+        self.ask_online(
+            b,
+            move |c: Online| async move { c.favorite(id, on).await },
+            move |s, b| {
+                s.change_post(b, id, |l| {
+                    l.favorited = on;
+                    l.favorites += if on { 1 } else { -1 };
+                });
+                let (root, account) = (s.root.borrow().clone(), b.account.clone());
+                if let Some(root) = root {
+                    glib::spawn_future_local(engine::with(root, async move |db| {
+                        db.mark_favorite(&account, id, on).await
+                    }));
+                }
+            },
+        );
     }
     fn search_online(&self, tag: &str) {
         self.close_post();
         self.go(Page::Online(Feed::Browse));
         if let Some(b) = self.browser() {
             self.close_pool(&b);
-            b.entry.set_text(tag);
+            b.query.replace(tag.into());
+            self.get::<gtk::SearchEntry>("online_search").set_text(tag);
             self.online_more(&b, true);
         }
     }
-    fn find_pool(&self, id: i64) {
+    pub fn find_pool(&self, id: i64) {
         let s = self.clone();
         glib::spawn_future_local(async move {
             let client = match s.online().await {
@@ -1018,7 +1393,10 @@ impl Explorer {
     }
 
     fn show_comments(&self, talk: &gtk::Box, post: i64) {
-        talk.append(&label("Comments", &["nav-title"]));
+        let body = vbox(8);
+        body.add_css_class("inspector-body");
+        fold(talk, "Comments", 0, &body);
+        let talk = &body;
         let list = vbox(10);
         list.append(&label("Loading…", &["subtle"]));
         talk.append(&list);
@@ -1130,7 +1508,7 @@ impl Explorer {
                             l.post.bytes() <= PLAY_LIMIT as u64,
                             "This file is too large to play here. Download it instead."
                         );
-                        let data = c.media(&url, PLAY_LIMIT).await?;
+                        let data = c.media(&url, PLAY_LIMIT, true).await?;
                         let mut file = tempfile::NamedTempFile::new()?;
                         file.write_all(&data)?;
                         Ok(file)
@@ -1174,7 +1552,7 @@ impl Explorer {
         match key {
             gdk::Key::f | gdk::Key::l if control => {
                 self.close_post();
-                b.entry.grab_focus();
+                self.get::<gtk::SearchEntry>("online_search").grab_focus();
             }
             gdk::Key::r if control => self.online_more(&b, true),
             gdk::Key::F5 => self.online_more(&b, true),

@@ -56,6 +56,10 @@ python3 tools/fixtures.py "$(mktemp -d)/provider" --provider
 
 The e621 mode is experimental and has only been tested against mock responses. API keys are stored in the system keyring. Account requests are read-only and media requests carry no credentials. Archive only what you are allowed to, follow the [provider rules](https://e621.net/wiki_pages/2425), and use data exports for bulk research.
 
+## Browse e621
+
+**Browse**, **Starred** (your e621 favorites) and **Browse pools** use your connected account and respect its blacklist. Open a post to vote, favorite, comment or download it. **Download pool** adds a comic to your stash, where it can be read in order under **Pools**. Votes, favorites and comments are public actions on your account and are sent only when you click.
+
 ## License
 
 DragonStash is free software under the [GNU General Public License](LICENSE), version 3 or later.

@@ -300,6 +300,9 @@ impl Explorer {
         });
     }
     fn refresh(&self) {
+        if self.reload_online() {
+            return;
+        }
         if self.working.get() {
             return;
         }
@@ -478,6 +481,8 @@ impl Explorer {
             )
         } else if !self.viewer_text.borrow().is_empty() {
             self.viewer_text.borrow().clone()
+        } else if let Page::Online(_) = self.page.get() {
+            self.online_status()
         } else if self.page.get() == Page::Preferences {
             "Changes saved automatically".into()
         } else if self.page.get() == Page::Sync {
@@ -545,18 +550,29 @@ impl Explorer {
         let show = |id: &str, on: bool| self.get::<gtk::Widget>(id).set_visible(on);
         show("header", !(full && viewing));
         show("status_bar", !(full && viewing));
-        show("back", viewing);
+        let site = self.online_chrome();
+        let post = site.as_ref().is_some_and(|s| s.0);
+        if let Some((open, back, title)) = &site {
+            if let Some(back) = back {
+                self.name_back(back);
+            }
+            if *open {
+                self.get::<gtk::Label>("page_title").set_label(title);
+            }
+        }
+        let back = site.as_ref().is_some_and(|s| s.1.is_some());
+        show("back", viewing || back);
         show("viewer_tools", viewing);
-        show("refresh", library && !viewing);
-        show("nav_toggle", !viewing);
-        show("details_toggle", library);
+        show("refresh", (library || site.is_some()) && !viewing && !post);
+        show("nav_toggle", !viewing && !post);
+        show("details_toggle", library || post);
         show(
             "size_box",
             library && !viewing && !self.settings.borrow().list,
         );
         show(
             "nav",
-            !viewing && self.get::<gtk::ToggleButton>("nav_toggle").is_active(),
+            !viewing && !post && self.get::<gtk::ToggleButton>("nav_toggle").is_active(),
         );
         show(
             "inspector",
@@ -567,6 +583,8 @@ impl Explorer {
         self.get::<gtk::Stack>("title_stack")
             .set_visible_child_name(if library && !viewing {
                 "search"
+            } else if site.is_some() && !post {
+                "online"
             } else {
                 "title"
             });
@@ -621,6 +639,15 @@ impl Explorer {
         self.chrome();
     }
 
+    fn name_back(&self, text: &str) {
+        let back = self.get::<gtk::Button>("back").child();
+        if let Some(l) = back
+            .and_then(|c| c.last_child())
+            .and_downcast::<gtk::Label>()
+        {
+            l.set_label(text);
+        }
+    }
     /// The inspector keeps its width when the navigation comes or goes.
     fn keep_inspector(&self, width: i32) {
         let paned = self.get::<gtk::Paned>("library");
@@ -636,14 +663,7 @@ impl Explorer {
         let inspector = self.get::<gtk::Box>("inspector").width();
         // Back leads to the view the file was opened from.
         let from = self.get::<gtk::Label>("heading").label();
-        if let Some(text) = self
-            .get::<gtk::Button>("back")
-            .child()
-            .and_then(|c| c.last_child())
-            .and_downcast::<gtk::Label>()
-        {
-            text.set_label(&from);
-        }
+        self.name_back(&from);
         self.save_note();
         self.selection.select_item(at, true);
         let root = self.root.borrow().clone().unwrap_or_default();
@@ -921,7 +941,11 @@ impl Explorer {
         r.append(&label("All media", &[]));
         back.set_child(Some(&r));
         let s = self.clone();
-        back.connect_clicked(move |_| s.close_viewer());
+        back.connect_clicked(move |_| {
+            if !s.online_back() {
+                s.close_viewer();
+            }
+        });
         let tools = self.get::<gtk::Box>("viewer_tools");
         let zoom = |name: &str, tip: &str, factor: f64| {
             let b = icon_button(name, tip);
@@ -1084,6 +1108,7 @@ impl Explorer {
                 }
             });
         self.install_live();
+        self.install_online();
         self.get::<gtk::Box>("empty")
             .prepend(&mascot(Pose::Waiting, 96));
         let window = self.get::<adw::ApplicationWindow>("window");

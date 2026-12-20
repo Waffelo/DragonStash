@@ -6,8 +6,11 @@ use std::sync::Arc;
 
 pub const PAGE: usize = 60;
 static NEVER: AtomicBool = AtomicBool::new(false);
-/// Pictures come from a separate file server, a few at a time.
-static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// Pictures come from a separate file server, a few at a time. The open post
+/// has its own places, so it never waits behind a page of previews.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+static FRONT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+pub const PICTURE: usize = 32 << 20;
 
 struct Inner {
     session: ClientSession,
@@ -385,14 +388,14 @@ impl Online {
         Ok(())
     }
     /// A picture or video from the file server. Carries no credentials.
-    pub async fn media(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+    pub async fn media(&self, url: &str, limit: usize, front: bool) -> Result<Vec<u8>> {
         let mut url = check_url(url)?;
         if let Some(host) = &self.0.media {
             let path = url.path().to_owned();
             url = host.clone();
             url.set_path(&path);
         }
-        let _slot = SLOTS.acquire().await?;
+        let _slot = if front { &FRONT } else { &SLOTS }.acquire().await?;
         let response = self
             .0
             .session
@@ -402,6 +405,63 @@ impl Online {
             .await
             .map_err(|e| e.without_url())?;
         read(response, limit).await
+    }
+    /// A picture, from `store` if it was fetched before. Addresses contain the
+    /// checksum of the file, so a stored copy never gets old.
+    pub async fn picture(&self, url: &str, front: bool, store: Option<PathBuf>) -> Result<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        let place = store.map(|dir| {
+            let file = dir.join(format!("{:x}", Sha256::digest(url)));
+            (dir, file)
+        });
+        if let Some((_, file)) = &place
+            && let Ok(data) = fs::read(file)
+        {
+            if let Ok(f) = File::options().append(true).open(file) {
+                let _ = f.set_modified(SystemTime::now());
+            }
+            return Ok(data);
+        }
+        let data = self.media(url, PICTURE, front).await?;
+        if let Some((dir, file)) = place {
+            // Only a convenience, so a full disk must not hide the picture.
+            let _ = keep(&dir, &file, &data);
+        }
+        Ok(data)
+    }
+}
+fn keep(dir: &Path, file: &Path, data: &[u8]) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(dir)?;
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.persist(file)?;
+    Ok(())
+}
+/// Remove the pictures that were not used for the longest time.
+pub fn trim(dir: &Path, limit: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    files.sort_unstable();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total -= size;
+        }
     }
 }
 
@@ -663,16 +723,28 @@ mod tests {
         assert_eq!(ids, [2, 1]);
         assert_eq!(plain(&c.comments(1).await?[0].body), "Nice one");
         assert!(
-            c.media("https://static1.e621.net/data/1.png", 9999)
+            c.media("https://static1.e621.net/data/1.png", 9999, true)
                 .await?
                 .len()
                 > 20
         );
         assert!(
-            c.media("https://elsewhere.example/data/1.png", 9999)
+            c.media("https://elsewhere.example/data/1.png", 9999, true)
                 .await
                 .is_err()
         );
+        let dir = tempfile::tempdir()?;
+        let store = || Some(dir.path().join("online"));
+        log.lock().unwrap().clear();
+        let url = "https://static1.e621.net/data/preview/1.jpg";
+        let first = c.picture(url, false, store()).await?;
+        assert_eq!(c.picture(url, false, store()).await?, first);
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let left = || fs::read_dir(dir.path().join("online")).unwrap().count();
+        trim(&store().unwrap(), first.len() as u64);
+        assert_eq!(left(), 1);
+        trim(&store().unwrap(), 0);
+        assert_eq!(left(), 0);
         log.lock().unwrap().clear();
         c.vote(1, -1).await?;
         c.vote(1, 0).await?;

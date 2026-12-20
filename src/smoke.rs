@@ -451,31 +451,51 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
     shot(s, "browse");
     s.open_post_at(0);
     until("GET /comments.json");
+    // Small first, then sharper, each only once.
+    until("GET /data/1.png");
+    let order = |text: &str| log.lock().unwrap().iter().position(|l| l == text).unwrap();
+    assert!(order("GET /data/preview/1.jpg") < order("GET /data/sample/1.jpg"));
+    assert!(order("GET /data/sample/1.jpg") < order("GET /data/1.png"));
+    until("GET /data/sample/2.jpg");
     shot(s, "post");
     let press = |text: &str| {
         let root = s.get::<gtk::Box>("online_page");
         let b = find_button(root.upcast_ref(), text).unwrap_or_else(|| panic!("No {text}"));
         b.emit_clicked();
     };
-    press("Upvote 5");
+    press("Upvote");
     until("POST /posts/1/votes.json score=1");
-    press("Upvote 6");
+    press("Remove vote");
     until("DELETE /posts/1/votes.json");
-    press("Favorite");
+    press("Add to e621 favorites");
     until("POST /favorites.json post_id=1");
-    press("Unfavorite");
+    press("Remove from e621 favorites");
     until("DELETE /favorites/1.json");
-    press("Open pool #7");
+    s.close_post();
+    s.open_post_at(0);
+    pump(500, || false);
+    for url in [
+        "GET /data/preview/1.jpg",
+        "GET /data/sample/1.jpg",
+        "GET /data/1.png",
+    ] {
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().filter(|l| *l == url).count(), 1, "{url}");
+    }
+    s.find_pool(7);
     until("GET /posts.json?tags=id%3A2%2C1");
     shot(s, "browse-pool");
     assert_eq!(s.online_rows(), 2, "{:#?}", log.lock().unwrap());
+    assert!(s.online_back());
+    until("GET /pools.json?page=2");
+    shot(s, "pools");
     s.groups.borrow_mut().accounts.retain(|a| !a.remote);
     s.forget_online();
     s.go(Page::Library(View::All));
 }
 fn find_button(w: &gtk::Widget, text: &str) -> Option<gtk::Button> {
     if let Some(b) = w.downcast_ref::<gtk::Button>()
-        && b.label().as_deref() == Some(text)
+        && (b.label().as_deref() == Some(text) || b.tooltip_text().as_deref() == Some(text))
     {
         return Some(b.clone());
     }

@@ -120,9 +120,9 @@ impl Explorer {
         let lib = |v| Page::Library(v);
         self.nav_head(&top, "e621", None);
         for (feed, name, text) in [
-            (online::Feed::Browse, "search", "Browse e621"),
-            (online::Feed::Favorites, "heart", "Favorites on e621"),
-            (online::Feed::Pools, "list", "Pools on e621"),
+            (online::Feed::Browse, "search", "Browse"),
+            (online::Feed::Favorites, "heart", "Starred"),
+            (online::Feed::Pools, "list", "Browse pools"),
         ] {
             self.nav_add(&top, Page::Online(feed), name, text);
         }

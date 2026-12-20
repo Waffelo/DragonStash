@@ -33,6 +33,19 @@ Adw.ApplicationWindow window {
           };
         }
         StackPage {
+          name: "online";
+          child: Box online_box {
+            hexpand: false;
+            halign: center;
+            styles ["search-box"]
+            width-request: 440;
+            SearchEntry online_search {
+              hexpand: true;
+              accessibility { label: "Search e621"; }
+            }
+          };
+        }
+        StackPage {
           name: "title";
           child: Label page_title { ellipsize: middle; max-width-chars: 44; styles ["heading"] };
         }

@@ -83,6 +83,10 @@ Treat budgets as ceilings, never preallocate them. Reduce them on low-memory sys
 - [x] **M5 — Sync and MVP.** Add schedules, reconciliation, metadata refresh, history and repair. Test newly favorited old posts, partial scans, removed favorites, offline mounts and restart after a crash. Confirm personal metadata and originals survive.
 - [ ] **M6 — Organization and release.** Add multiple accounts, collections, saved searches, personal notes, privacy controls, backup/restore and optional reorganization. Validate portability, keyboard access, scaling, Flatpak permissions and performance before release.
 
+- [ ] **M7 — e621 browser and pools.** Browse, search and sort posts, the account's favorites and pools. Vote, favorite, comment and download to the stash. Read downloaded pools in order. Confirm each action once with the user's account before checking this off.
+- [ ] **M8 — Mascot and branding.** The user designs these with Astra. Every mascot spot goes through `widgets::mascot`.
+- [ ] **M9 — Extensions.** A plugin system for adding features. Decide on isolation, permissions and a stable interface before writing code.
+
 ## Benchmark protocol
 
 Generate reproducible local fixtures for 1k, 10k and 100k indexed posts with varied images, animations, videos, malformed files and an oversized image. Record hardware, storage, display scale, build profile and fixture seed. Separate cold and warm runs. Scroll fast, reverse, stop, open an image, step through neighbors and repeat during indexing. Compare SSD with slower storage where available.
@@ -121,3 +125,9 @@ Keep entries under 10 lines. Older entries live in docs/progress-archive.md.
 - 55 unit tests pass, and the window test passes at 1x and 2x scale. It also checks spoken names and Tab access on every page it opens.
 - The Flatpak builds on GNOME 50. Installed for a test, the window test passed inside it and PNG, JPEG, WebP, GIF, MP4 and WebM previews worked. AVIF is untested there.
 - Release benchmark again, 100k files: first preview 0.1 s, loaded 3.7 s, queries 19 to 72 ms median, frames p95 16.7 ms, idle CPU 0.5%, 345 MiB.
+
+### 2026-12-20 — Viewer tools, loading tiles and e621 browser
+
+- Viewer: volume above the speaker icon, copy image or file, file metadata window, placeholder for missing files. GIFs have no timeline and are marked GIF. Grid: missing tiles fill from the bottom while downloading, new pictures fade in, the view glides to new files.
+- Added e621 pages for posts, favorites and pools (migration 0007). Compared with the Compact frames at 1200 × 820.
+- 58 unit tests and the window test at 1x and 2x scale pass. All e621 requests ran against a local stand-in only.

@@ -307,6 +307,9 @@ impl Explorer {
         if old.is_none_or(|o| o.tag_counts != s.tag_counts) {
             self.inspect();
         }
+        if old.is_some_and(|o| o.disk_cache && !s.disk_cache) {
+            self.clear_online();
+        }
         self.stop_hover();
         self.schedule();
     }
@@ -857,7 +860,12 @@ impl Explorer {
         for (text, rebuild) in [("Clear cache", false), ("Rebuild previews", true)] {
             let b = gtk::Button::with_label(text);
             let s = self.clone();
-            b.connect_clicked(move |_| Pool::clear(&s.pool, rebuild));
+            b.connect_clicked(move |_| {
+                Pool::clear(&s.pool, rebuild);
+                if !rebuild {
+                    s.clear_online();
+                }
+            });
             buttons.append(&b);
         }
         usage.append(&buttons);

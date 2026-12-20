@@ -170,6 +170,23 @@ fn push(tokens: &mut Vec<String>, token: String) {
     tokens.push(token);
 }
 
+/// Full-width title that folds the part below it.
+pub fn group_head(title: &str, count: usize) -> gtk::ToggleButton {
+    let head = gtk::ToggleButton::new();
+    head.add_css_class("flat");
+    head.add_css_class("tag-head");
+    let r = hbox(8);
+    r.append(&icon("down"));
+    let title = label(title, &[]);
+    title.set_hexpand(true);
+    r.append(&title);
+    if count > 0 {
+        r.append(&label(&count.to_string(), &["subtle"]));
+    }
+    head.set_child(Some(&r));
+    head
+}
+
 /// Tag groups in the order they are shown.
 pub const GROUPS: [&str; 10] = [
     "personal",
@@ -189,7 +206,7 @@ pub fn chip_class(w: &impl IsA<gtk::Widget>, group: &str) {
     w.add_css_class("tag-chip");
     w.add_css_class(&format!("tag-{group}"));
 }
-fn chip_label(text: &str) -> gtk::Label {
+pub fn chip_label(text: &str) -> gtk::Label {
     let l = label(text, &[]);
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
     l.set_max_width_chars(28);
@@ -384,16 +401,7 @@ impl Search {
             if names.is_empty() {
                 continue;
             }
-            let head = gtk::ToggleButton::new();
-            head.add_css_class("flat");
-            head.add_css_class("tag-head");
-            let r = hbox(8);
-            r.append(&icon("down"));
-            let title = label(&(group[..1].to_uppercase() + &group[1..]), &[]);
-            title.set_hexpand(true);
-            r.append(&title);
-            r.append(&label(&names.len().to_string(), &["subtle"]));
-            head.set_child(Some(&r));
+            let head = group_head(&(group[..1].to_uppercase() + &group[1..]), names.len());
             self.tags.append(&head);
             let list = adw::WrapBox::builder()
                 .child_spacing(5)
