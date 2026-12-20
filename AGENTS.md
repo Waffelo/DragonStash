@@ -7,7 +7,7 @@ Rust, GTK4 and Libadwaita archive for e621 favorites. Linux only.
 - Read `HANDOFF.md` first, then only the files your task touches. Open `DragonStash-PLAN.md` at **Milestones** and skip `docs/progress-archive.md`.
 - Use grep and line ranges for source. Open one design PNG at a time, only for the screen being changed.
 - Filter build and test output (`--message-format short`, `| tail`). Never print lockfiles or whole logs.
-- Start a fresh session per milestone or screen. Use subagents only for independent work that would otherwise fill this context, and ask for short answers.
+- No subagents or delegation. Work directly on one task per session. Minimize output and use small relevant screenshot crops.
 
 ## Commands
 

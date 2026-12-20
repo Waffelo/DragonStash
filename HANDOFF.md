@@ -1,17 +1,24 @@
 # Handoff
 
-Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `main` 118f55f. Not merged, not pushed. No jobs running.
+Updated 2026-12-20. Branch `feat/m5-m6-compact-ui`, not merged or pushed. No jobs running.
+
+## Start here
+
+- User wants low usage. No subagents (project permission denied). Keep replies short, scope reads and checks to one task. Never launch test windows on the desktop. Do not install Flatpak. Logo and mascot postponed; original placeholder restored, drafts archived.
+- `./build/dragonstash` rebuilt. Explorer WASD, viewer A/D and W/S, Space, GIF autoplay, right-click fix, hover improvements, collapsible/reorderable sidebar, in-app View post and e621 grid/list landed. External icon still opens the website.
+- Next: ask what **Write tags into file** reports for a skipped video. MP4/WebM sync passed with generated files; user's specific failure not reproduced. See `docs/metadata.md`. Check hover smoothness with user. A nonfatal GTK focus warning remains; diagnostic `/tmp/opencode/gtk-gdb.log` if available.
+- For UI use `.claude/skills/dragonstash-compact/SKILL.md` and Compact exports. Figma access unavailable last session. `design/current/` predates these fixes. Browser polish and live checks remain.
 
 ## State
 
 - M1 to M5 done. M6 features are in, release checks are not.
-- All commands in `AGENTS.md` pass: fmt, clippy, 58 unit tests, window test at 1x and 2x scale, plus `meson compile -C build`.
+- Earlier full suite: 58 unit tests and hidden 1×/2× windows passed. New video sync test passed separately. Latest WASD hidden window test, Clippy, formatting and Meson build passed.
 - `.claude/worktrees/m5-m6` belongs to an older session with no code changes. This branch replaces it.
 - `design/reference/Compact/` and two PNGs beside it are the user's untracked files. Left uncommitted on purpose.
 
 ## Design
 
-The user designs mascot and branding with Astra. `design/ASTRA.md` is the report for that, with screenshots in `design/current/`. Do not invent visuals.
+Branding is on hold. `design/ASTRA.md` is historical.
 
 ## Next, in order
 
@@ -27,7 +34,7 @@ The user designs mascot and branding with Astra. `design/ASTRA.md` is the report
 - **Mascot**: `widgets::mascot` draws every placeholder.
 - **Live rows** (`live.rs`): new files join the grid during a sync. If the user is scrolled down or in the viewer they are held back behind a button. Reloads edit rows in place, so the view never jumps.
 - **Missing files**: every sync calls `restore_missing`, which queues lost files ahead of new favorites.
-- **Tags in files** (`embed.rs`): written as XMP inside PNG, JPEG, WebP and GIF files. Turning the option on starts `Task::Embed(None)` for every download, and each later sync continues. `Task::Embed(Some(ids))` from the file menu or metadata window also covers imported files. `media.sha256` and `transfers.local_hash` follow the new bytes, `transfers.digest` stays the provider's checksum. Personal tags are left out. Videos are not supported.
+- **Tags in files**: opt-in XMP for PNG, JPEG, WebP, GIF, MP4 and WebM up to 128 MiB. Writes after each verified download, then checks refreshed tags at sync end. Manual writes include imports. Progress counts checked files; first skip reason appears in status. Personal tags excluded.
 
 ## Known gaps
 
