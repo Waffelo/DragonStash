@@ -1,4 +1,5 @@
-//! Writes tags into image files as XMP. Pixel data is copied unchanged.
+//! Writes XMP without changing encoded media.
+mod video;
 use anyhow::{Context, Result, bail, ensure};
 
 const RDF_END: &str = "</rdf:RDF>";
@@ -77,14 +78,18 @@ fn items(text: &str, name: &str) -> Vec<String> {
         .filter_map(|i| Some(unescape(i.split_once("</rdf:li>")?.0)))
         .collect()
 }
-/// Metadata inside an image, or None if it has none.
+/// Metadata inside a file, or None if it has none.
 pub fn read(file: &[u8]) -> Result<Option<Found>> {
     let mut raw = None;
-    // The rewritten copy is thrown away, only the old text matters.
-    Facts::rewrite(file, &mut |old| {
-        raw = old.map(str::to_owned);
-        Ok(String::new())
-    })?;
+    if let Some(format @ (Kind::Mp4 | Kind::Webm)) = kind(file) {
+        raw = video::locate(file, format)?.text.map(str::to_owned);
+    } else {
+        // The rewritten copy is thrown away, only the old text matters.
+        Facts::rewrite(file, &mut |old| {
+            raw = old.map(str::to_owned);
+            Ok(String::new())
+        })?;
+    }
     Ok(raw.map(|raw| {
         let one = |name: &str| field(&raw, &format!("dragonstash:{name}")).map(unescape);
         Found {
@@ -151,6 +156,14 @@ impl Facts {
         Ok(text)
     }
     pub fn written_in(&self, file: &[u8]) -> bool {
+        if let Some(format @ (Kind::Mp4 | Kind::Webm)) = kind(file) {
+            return video::locate(file, format)
+                .ok()
+                .and_then(|packet| packet.text)
+                .is_some_and(|text| {
+                    text.contains(&self.block(true)) || text.contains(&self.block(false))
+                });
+        }
         let has = |block: String| file.windows(block.len()).any(|w| w == block.as_bytes());
         has(self.block(true)) || has(self.block(false))
     }
@@ -164,6 +177,7 @@ impl Facts {
             Some(Kind::Jpeg) => Self::jpeg(file, merge),
             Some(Kind::Webp) => Self::webp(file, merge),
             Some(Kind::Gif) => Self::gif(file, merge),
+            Some(format @ (Kind::Mp4 | Kind::Webm)) => video::locate(file, format)?.write(merge),
             None => bail!("This format cannot hold tags"),
         }
     }
@@ -340,7 +354,16 @@ impl Facts {
                 _ => bail!("Damaged GIF"),
             };
             let part = file.get(at..end).context("Damaged GIF")?;
-            if part.starts_with(GIF_XMP) && part.len() >= GIF_XMP.len() + GIF_TRAILER {
+            if part.starts_with(GIF_XMP) {
+                ensure!(
+                    old.is_none()
+                        && part.len() >= GIF_XMP.len() + GIF_TRAILER
+                        && part[part.len() - GIF_TRAILER..]
+                            .iter()
+                            .copied()
+                            .eq(std::iter::once(1).chain((0..=255).rev()).chain([0])),
+                    "Unexpected GIF metadata"
+                );
                 let text = &part[GIF_XMP.len()..part.len() - GIF_TRAILER];
                 old = Some(std::str::from_utf8(text)?);
             } else {
@@ -358,12 +381,14 @@ impl Facts {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Png,
     Jpeg,
     Webp,
     Gif,
+    Mp4,
+    Webm,
 }
 /// Formats that can hold tags, from the first twelve bytes.
 pub fn kind(head: &[u8]) -> Option<Kind> {
@@ -375,6 +400,15 @@ pub fn kind(head: &[u8]) -> Option<Kind> {
         Some(Kind::Webp)
     } else if head.starts_with(b"GIF8") {
         Some(Kind::Gif)
+    } else if head.starts_with(b"\x1aE\xdf\xa3") {
+        Some(Kind::Webm)
+    } else if head.get(4..8) == Some(b"ftyp")
+        && matches!(
+            head.get(8..12),
+            Some(b"isom" | b"mp41" | b"mp42" | b"avc1" | b"M4V " | [b'i', b's', b'o', b'0'..=b'9'])
+        )
+    {
+        Some(Kind::Mp4)
     } else {
         None
     }
@@ -436,6 +470,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let still = ["-f", "lavfi", "-i", "testsrc2=s=65x47", "-frames:v", "1"];
         let moving = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=5:d=1"];
+        let movie = [
+            &moving[..],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-metadata",
+                "title=Foreign title",
+            ],
+        ]
+        .concat();
         let lossless = [&still[..], &["-lossless", "1", "-pix_fmt", "bgra"]].concat();
         for (name, args) in [
             ("a.png", &still[..]),
@@ -443,11 +489,23 @@ mod tests {
             ("a.webp", &still[..]),
             ("b.webp", &lossless[..]),
             ("a.gif", &moving[..]),
+            ("a.mp4", &movie[..]),
+            ("a.webm", &movie[..]),
         ] {
             let path = dir.path().join(name);
             ffmpeg(args, &path, &[]);
             let frames = || ffmpeg(&["-i"], &path, &["-f", "framemd5", "-"]);
             let (plain, before) = (std::fs::read(&path)?, frames());
+            assert_eq!(kind(&plain[..12]), kind(&plain));
+            if name == "a.gif" {
+                assert_eq!(
+                    String::from_utf8_lossy(&before)
+                        .lines()
+                        .filter(|l| !l.starts_with('#'))
+                        .count(),
+                    5
+                );
+            }
             let first = facts("sky").write(&plain)?;
             assert!(facts("sky").written_in(&first) && !facts("sky").written_in(&plain));
             std::fs::write(&path, &first)?;
@@ -455,15 +513,52 @@ mod tests {
                 std::fs::write(Path::new(&keep).join(name), &first)?;
             }
             assert_eq!(before, frames(), "{name}");
-            assert!(crate::media::decode(&path, 64).is_ok(), "{name}");
+            if matches!(kind(&plain), Some(Kind::Mp4 | Kind::Webm)) {
+                assert!(facts("sun").write(&first[..first.len() - 1]).is_err());
+                if name == "a.mp4" {
+                    assert!(first.starts_with(&plain));
+                } else {
+                    let mut matroska = plain.clone();
+                    let at = plain.windows(4).position(|w| w == b"webm").unwrap();
+                    matroska[at..at + 4].copy_from_slice(b"mkv!");
+                    assert!(facts("sky").write(&matroska).is_err());
+                }
+                let info = Command::new("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format_tags=title:stream=codec_type",
+                    ])
+                    .arg(&path)
+                    .output()?;
+                let info = String::from_utf8(info.stdout)?;
+                assert!(
+                    info.contains("Foreign title")
+                        && info.contains("audio")
+                        && info.contains("video"),
+                    "{name}: {info}"
+                );
+            } else {
+                assert!(crate::media::decode(&path, 64).is_ok(), "{name}");
+            }
             let found = read(&first)?.unwrap();
             assert_eq!(found.program.as_deref(), Some("DragonStash"));
+            assert_eq!(found.post.as_deref(), Some("42"));
+            assert_eq!(found.link, facts("sky").link);
+            assert_eq!(found.checksum, facts("sky").checksum);
             assert_eq!(found.tags, facts("sky").tags, "{name}");
             assert_eq!(found.keywords, ["a&b", "sky"]);
             assert_eq!(read(&plain)?, None, "{name}");
             // New tags replace the old block instead of piling up.
             let second = facts("sun").write(&first)?;
             assert_eq!(second, facts("sun").write(&plain)?, "{name}");
+            assert_eq!(read(&second)?.unwrap().tags, facts("sun").tags);
+            if name == "a.gif" {
+                assert!(second.starts_with(&plain[..plain.len() - 1]));
+                std::fs::write(&path, second)?;
+                assert_eq!(before, frames());
+            }
             // Cut files fail cleanly.
             for n in 0..plain.len().min(400) {
                 let _ = facts("sky").write(&plain[..n]);
