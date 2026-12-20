@@ -48,6 +48,47 @@ pub enum Page {
     Setup,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Section {
+    Online,
+    Library,
+    Media,
+    Collections,
+    Pools,
+    Searches,
+    Manage,
+}
+
+impl Section {
+    pub const ALL: [Self; 7] = [
+        Self::Online,
+        Self::Library,
+        Self::Media,
+        Self::Collections,
+        Self::Pools,
+        Self::Searches,
+        Self::Manage,
+    ];
+
+    fn heading(self) -> (&'static str, Option<Add>) {
+        match self {
+            Self::Online => ("e621", None),
+            Self::Library => ("Library", None),
+            Self::Media => ("Media types", None),
+            Self::Collections => (
+                "Collections",
+                Some(("New collection", |s| s.new_collection(false))),
+            ),
+            Self::Pools => ("Pools", None),
+            Self::Searches => (
+                "Saved searches",
+                Some(("Save current search", Explorer::new_search)),
+            ),
+            Self::Manage => ("Manage", None),
+        }
+    }
+}
+
 /// Tooltip and action behind a section's plus button.
 type Add = (&'static str, fn(&Explorer));
 
@@ -92,12 +133,56 @@ impl Explorer {
         parent.append(&b);
         b
     }
-    fn nav_head(&self, parent: &gtk::Box, text: &str, add: Option<Add>) {
-        let h = hbox(4);
+    fn nav_head(
+        &self,
+        parent: &gtk::Box,
+        section: Section,
+        order: &[Section],
+        index: usize,
+        focus: bool,
+    ) -> gtk::Box {
+        let (text, add) = section.heading();
+        let h = hbox(2);
         h.add_css_class("nav-head");
+        let rows = vbox(0);
+        let toggle = gtk::Button::new();
+        toggle.set_hexpand(true);
+        toggle.add_css_class("flat");
+        toggle.add_css_class("nav-disclosure");
+        let title = hbox(3);
+        let arrow = icon("down");
+        arrow.set_pixel_size(14);
+        title.append(&arrow);
         let l = label(text, &["nav-title"]);
         l.set_hexpand(true);
-        h.append(&l);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.append(&l);
+        toggle.set_child(Some(&title));
+        let body = rows.clone();
+        let expand = move |button: &gtk::Button, open: bool| {
+            body.set_visible(open);
+            arrow.set_paintable(Some(&paintable(if open { "down" } else { "next" })));
+            let verb = if open { "Collapse" } else { "Expand" };
+            button.set_tooltip_text(Some(&format!("{verb} {text}")));
+            button.update_property(&[gtk::accessible::Property::Label(text)]);
+            button.update_state(&[gtk::accessible::State::Expanded(Some(open))]);
+        };
+        expand(
+            &toggle,
+            !self.settings.borrow().collapsed.contains(&section),
+        );
+        let s = self.clone();
+        toggle.connect_clicked(move |button| {
+            let open = s.settings.borrow().collapsed.contains(&section);
+            expand(button, open);
+            s.configure(|prefs| {
+                prefs.collapsed.retain(|&item| item != section);
+                if !open {
+                    prefs.collapsed.push(section);
+                }
+            });
+        });
+        h.append(&toggle);
         if let Some((tip, action)) = add {
             let b = icon_button("plus", tip);
             b.set_valign(gtk::Align::Center);
@@ -105,10 +190,50 @@ impl Explorer {
             b.connect_clicked(move |_| action(&s));
             h.append(&b);
         }
+        let menu = icon_button("more", &format!("Move {text}"));
+        menu.set_valign(gtk::Align::Center);
+        let neighbors = [
+            ("up", index.checked_sub(1).map(|i| order[i])),
+            ("down", order.get(index + 1).copied()),
+        ];
+        let s = self.clone();
+        menu.connect_clicked(move |button| {
+            let mut choices: Vec<Choice> = Vec::new();
+            for (direction, other) in neighbors {
+                let Some(other) = other else { continue };
+                let s = s.clone();
+                choices.push((
+                    direction,
+                    format!("Move {text} {direction}"),
+                    Box::new(move || {
+                        s.configure(|prefs| {
+                            let order = &mut prefs.sidebar_order;
+                            let position = |item| order.iter().position(|&x| x == item).unwrap();
+                            let (from, to) = (position(section), position(other));
+                            order.swap(from, to);
+                        });
+                        // Let the popover detach before replacing its anchor.
+                        let s = s.clone();
+                        glib::idle_add_local_once(move || s.rebuild_nav(Some(section)));
+                    }),
+                ));
+            }
+            popup(button, choices);
+        });
+        h.append(&menu);
         parent.append(&h);
+        parent.append(&rows);
+        if focus {
+            menu.grab_focus();
+        }
+        rows
     }
     /// Rebuilt when collections or saved searches change.
     pub fn build_nav(&self) {
+        self.rebuild_nav(None);
+    }
+
+    fn rebuild_nav(&self, focus: Option<Section>) {
         let top = self.get::<gtk::Box>("nav_library");
         let bottom = self.get::<gtk::Box>("nav_manage");
         clear(&top);
@@ -118,87 +243,99 @@ impl Explorer {
             ..Default::default()
         });
         let lib = |v| Page::Library(v);
-        self.nav_head(&top, "e621", None);
-        for (feed, name, text) in [
-            (online::Feed::Browse, "search", "Browse"),
-            (online::Feed::Favorites, "heart", "Starred"),
-            (online::Feed::Pools, "list", "Browse pools"),
-        ] {
-            self.nav_add(&top, Page::Online(feed), name, text);
-        }
-        self.nav_head(&top, "Library", None);
-        self.nav_add(&top, lib(View::All), "grid", "All media");
-        self.nav_add(&top, lib(View::Recent), "clock", "Recently added");
-        self.nav_add(&top, lib(View::Starred), "heart", "Favorites");
-        self.nav_add(&top, lib(View::Random), "shuffle", "Random");
-        self.nav_add(&top, lib(View::Missing), "warning", "Missing files");
-        self.nav_head(&top, "Media types", None);
-        self.nav_add(&top, lib(View::Images), "image", "Images");
-        self.nav_add(&top, lib(View::Gifs), "gif", "GIFs");
-        self.nav_add(&top, lib(View::Videos), "video", "Videos");
-        self.nav_head(
-            &top,
-            "Collections",
-            Some(("New collection", |s| s.new_collection(false))),
-        );
         let groups = self.groups.borrow();
-        for c in &groups.collections {
-            let b = self.nav_add(&top, lib(View::Collection(c.id)), "folder", &c.name);
-            self.removable(&b, c, false);
+        let mut order = self.settings.borrow().sidebar_order.clone();
+        if groups.pools.is_empty() {
+            order.retain(|&section| section != Section::Pools);
         }
-        if !groups.pools.is_empty() {
-            self.nav_head(&top, "Pools", None);
-        }
-        for p in &groups.pools {
-            let b = self.nav_add(&top, lib(View::Pool(p.id)), "list", &p.name);
-            let click = gtk::GestureClick::builder().button(3).build();
-            let (s, id) = (self.clone(), p.id);
-            click.connect_pressed(move |g, _, _, _| {
-                let (Some(w), s) = (g.widget(), s.clone()) else {
-                    return;
-                };
-                let remove = move || {
-                    if s.page.get() == Page::Library(View::Pool(id)) {
-                        s.go(Page::Library(View::All));
+        for (index, &section) in order.iter().enumerate() {
+            // Keep Manage pinned only when last, so long lists always scroll.
+            let parent = if section == Section::Manage && index + 1 == order.len() {
+                &bottom
+            } else {
+                &top
+            };
+            let rows = self.nav_head(parent, section, &order, index, focus == Some(section));
+            match section {
+                Section::Online => {
+                    for (feed, name, text) in [
+                        (online::Feed::Browse, "search", "Browse"),
+                        (online::Feed::Favorites, "heart", "Starred"),
+                        (online::Feed::Pools, "list", "Browse pools"),
+                    ] {
+                        self.nav_add(&rows, Page::Online(feed), name, text);
                     }
-                    s.change_groups(async move |db| db.remove_pool(id).await);
-                };
-                popup(
-                    &w,
-                    vec![("close", "Remove pool, keep files".into(), Box::new(remove))],
-                );
-            });
-            b.add_controller(click);
-        }
-        self.nav_head(
-            &top,
-            "Saved searches",
-            Some(("Save current search", Explorer::new_search)),
-        );
-        for q in &groups.searches {
-            let b = gtk::Button::new();
-            b.add_css_class("flat");
-            b.add_css_class("nav-row");
-            let r = hbox(11);
-            r.append(&icon("bookmark"));
-            let l = label(&q.name, &[]);
-            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            r.append(&l);
-            b.set_child(Some(&r));
-            b.set_tooltip_text(Some(&q.query));
-            let (s, query) = (self.clone(), q.query.clone());
-            b.connect_clicked(move |_| {
-                s.go(Page::Library(View::All));
-                s.search.set_query(&query);
-            });
-            self.removable(&b, q, true);
-            top.append(&b);
+                }
+                Section::Library => {
+                    self.nav_add(&rows, lib(View::All), "grid", "All media");
+                    self.nav_add(&rows, lib(View::Recent), "clock", "Recently added");
+                    self.nav_add(&rows, lib(View::Starred), "heart", "Favorites");
+                    self.nav_add(&rows, lib(View::Random), "shuffle", "Random");
+                    self.nav_add(&rows, lib(View::Missing), "warning", "Missing files");
+                }
+                Section::Media => {
+                    self.nav_add(&rows, lib(View::Images), "image", "Images");
+                    self.nav_add(&rows, lib(View::Gifs), "gif", "GIFs");
+                    self.nav_add(&rows, lib(View::Videos), "video", "Videos");
+                }
+                Section::Collections => {
+                    for c in &groups.collections {
+                        let b = self.nav_add(&rows, lib(View::Collection(c.id)), "folder", &c.name);
+                        self.removable(&b, c, false);
+                    }
+                }
+                Section::Pools => {
+                    for p in &groups.pools {
+                        let b = self.nav_add(&rows, lib(View::Pool(p.id)), "list", &p.name);
+                        let click = gtk::GestureClick::builder().button(3).build();
+                        let (s, id) = (self.clone(), p.id);
+                        click.connect_pressed(move |g, _, _, _| {
+                            let (Some(w), s) = (g.widget(), s.clone()) else {
+                                return;
+                            };
+                            let remove = move || {
+                                if s.page.get() == Page::Library(View::Pool(id)) {
+                                    s.go(Page::Library(View::All));
+                                }
+                                s.change_groups(async move |db| db.remove_pool(id).await);
+                            };
+                            popup(
+                                &w,
+                                vec![("close", "Remove pool, keep files".into(), Box::new(remove))],
+                            );
+                        });
+                        b.add_controller(click);
+                    }
+                }
+                Section::Searches => {
+                    for q in &groups.searches {
+                        let b = gtk::Button::new();
+                        b.add_css_class("flat");
+                        b.add_css_class("nav-row");
+                        let r = hbox(11);
+                        r.append(&icon("bookmark"));
+                        let l = label(&q.name, &[]);
+                        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        r.append(&l);
+                        b.set_child(Some(&r));
+                        b.set_tooltip_text(Some(&q.query));
+                        let (s, query) = (self.clone(), q.query.clone());
+                        b.connect_clicked(move |_| {
+                            s.go(Page::Library(View::All));
+                            s.search.set_query(&query);
+                        });
+                        self.removable(&b, q, true);
+                        rows.append(&b);
+                    }
+                }
+                Section::Manage => {
+                    self.nav_add(&rows, Page::Downloads, "download", "Downloads");
+                    self.nav_add(&rows, Page::Sync, "sync", "Sync & accounts");
+                    self.nav_add(&rows, Page::Preferences, "settings", "Preferences");
+                }
+            }
         }
         drop(groups);
-        self.nav_head(&bottom, "Manage", None);
-        self.nav_add(&bottom, Page::Downloads, "download", "Downloads");
-        self.nav_add(&bottom, Page::Sync, "sync", "Sync & accounts");
-        self.nav_add(&bottom, Page::Preferences, "settings", "Preferences");
         self.nav.borrow_mut().quiet = false;
         self.mark_nav();
         self.recount();

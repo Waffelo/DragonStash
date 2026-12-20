@@ -3,6 +3,7 @@ use crate::{
     Explorer, engine,
     library::sync::{Options, Sidecar},
     scheduler::Pool,
+    sidebar::Section,
     widgets::*,
 };
 use adw::prelude::*;
@@ -48,6 +49,8 @@ pub struct Settings {
     pub accent: u32,
     pub list: bool,
     pub sort: u32,
+    pub sidebar_order: Vec<Section>,
+    pub collapsed: Vec<Section>,
     /// Never, questionable and explicit, or everything.
     pub blur: u32,
     pub hide_unfocused: bool,
@@ -102,6 +105,8 @@ impl Settings {
             accent: 0,
             list: false,
             sort: 0,
+            sidebar_order: Section::ALL.to_vec(),
+            collapsed: Vec::new(),
             blur: 0,
             hide_unfocused: false,
             disk_cache: true,
@@ -205,6 +210,14 @@ impl Settings {
         self.gap = self.gap.clamp(0, 24);
         self.sort = self.sort.min(4);
         self.blur = self.blur.min(2);
+        // Preserve the saved order and append any newly introduced sections.
+        let mut order = Vec::new();
+        for section in self.sidebar_order.into_iter().chain(Section::ALL) {
+            if !order.contains(&section) {
+                order.push(section);
+            }
+        }
+        self.sidebar_order = order;
         self
     }
 }
@@ -1158,11 +1171,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("nested/preferences.json");
         assert_eq!(read(&file), Settings::default());
-        let custom = Settings {
+        let mut custom = Settings {
+            collapsed: vec![Section::Library],
             disk: 0,
             ram: 0,
             ..Settings::profile(2)
         };
+        custom.sidebar_order.swap(0, 1);
         save(&file, &Settings::default()).unwrap();
         save(&file, &custom).unwrap();
         assert_eq!(read(&file), custom);
