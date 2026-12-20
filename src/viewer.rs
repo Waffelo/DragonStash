@@ -18,7 +18,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -33,7 +33,16 @@ pub fn texture(p: &Preview) -> gdk::MemoryTexture {
     gdk::MemoryTexture::new(p.width, p.height, format, &p.bytes, p.stride)
 }
 
+const NONE: u64 = u64::MAX;
+/// Milliseconds shared between the player thread and the timeline.
+struct Clock {
+    position: AtomicU64,
+    /// Zero until the container reports it.
+    length: AtomicU64,
+    seek: AtomicU64,
+}
 struct Play {
+    clock: Arc<Clock>,
     path: PathBuf,
     hardware: bool,
     muted: bool,
@@ -73,6 +82,7 @@ fn stream(request: &Play, hardware: bool) -> Result<()> {
     let bus = player.bus().context("No playback bus")?;
     let run = || -> Result<()> {
         let mut playing = false;
+        let mut still = false;
         while !request.frames.is_closed() {
             let play = !request.paused.load(Ordering::Relaxed);
             if play != playing {
@@ -92,11 +102,34 @@ fn stream(request: &Play, hardware: bool) -> Result<()> {
                     _ => {}
                 }
             }
-            if !playing {
+            let clock = &request.clock;
+            if let Some(at) = player.query_position::<gst::ClockTime>() {
+                let target = clock.seek.swap(NONE, Ordering::Relaxed);
+                if target == NONE {
+                    clock.position.store(at.mseconds(), Ordering::Relaxed);
+                } else {
+                    let flags = gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE;
+                    let moved = player.seek_simple(flags, gst::ClockTime::from_mseconds(target));
+                    still = moved.is_ok() && !playing;
+                }
+            }
+            if clock.length.load(Ordering::Relaxed) == 0
+                && let Some(d) = player.query_duration::<gst::ClockTime>()
+            {
+                clock.length.store(d.mseconds(), Ordering::Relaxed);
+            }
+            let sample = if playing {
+                sink.try_pull_sample(gst::ClockTime::from_mseconds(20))
+            } else if still {
+                // Show the frame a paused seek landed on.
+                let frame = sink.try_pull_preroll(gst::ClockTime::from_mseconds(50));
+                still = frame.is_none();
+                frame
+            } else {
                 thread::sleep(Duration::from_millis(20));
                 continue;
-            }
-            if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(20)) {
+            };
+            if let Some(sample) = sample {
                 let caps = sample
                     .caps()
                     .and_then(|c| c.structure(0))
@@ -133,6 +166,7 @@ fn stream(request: &Play, hardware: bool) -> Result<()> {
 }
 
 pub struct Hover {
+    clock: Arc<Clock>,
     paused: Arc<AtomicBool>,
     frames: Receiver<Result<Preview>>,
     task: glib::JoinHandle<()>,
@@ -152,28 +186,60 @@ fn playback(
     edge: i32,
     failed: impl Fn(String) + 'static,
 ) -> Hover {
-    static PLAYER: OnceLock<Sender<Play>> = OnceLock::new();
-    let player = PLAYER.get_or_init(|| {
-        let (tx, rx) = bounded::<Play>(1);
-        thread::spawn(move || {
-            while let Ok(job) = rx.recv_blocking() {
-                if job.frames.is_closed() {
-                    continue;
+    start(path, picture, (hardware, muted, edge), failed, |job| {
+        static PLAYER: OnceLock<Sender<Play>> = OnceLock::new();
+        let player = PLAYER.get_or_init(|| {
+            let (tx, rx) = bounded::<Play>(1);
+            thread::spawn(move || {
+                while let Ok(job) = rx.recv_blocking() {
+                    perform(&job);
                 }
-                let mut result = stream(&job, job.hardware);
-                if result.is_err() && job.hardware && !job.frames.is_closed() {
-                    result = stream(&job, false);
-                }
-                if let Err(e) = result {
-                    let _ = job.frames.force_send(Err(e));
-                }
-            }
+            });
+            tx
         });
-        tx
-    });
+        let _ = player.force_send(job);
+    })
+}
+fn perform(job: &Play) {
+    if job.frames.is_closed() {
+        return;
+    }
+    let mut result = stream(job, job.hardware);
+    if result.is_err() && job.hardware && !job.frames.is_closed() {
+        result = stream(job, false);
+    }
+    if let Err(e) = result {
+        let _ = job.frames.force_send(Err(e));
+    }
+}
+/// Muted loop on its own thread. The caller limits how many run.
+pub fn autoplay(path: PathBuf, picture: &gtk::Picture, hardware: bool) -> Hover {
+    start(
+        path,
+        picture,
+        (hardware, true, 256),
+        |_| {},
+        |job| {
+            thread::spawn(move || perform(&job));
+        },
+    )
+}
+fn start(
+    path: PathBuf,
+    picture: &gtk::Picture,
+    (hardware, muted, edge): (bool, bool, i32),
+    failed: impl Fn(String) + 'static,
+    submit: impl FnOnce(Play),
+) -> Hover {
     let (tx, rx) = bounded(1);
     let paused = Arc::new(AtomicBool::new(false));
-    let _ = player.force_send(Play {
+    let clock = Arc::new(Clock {
+        position: AtomicU64::new(0),
+        length: AtomicU64::new(0),
+        seek: AtomicU64::new(NONE),
+    });
+    submit(Play {
+        clock: clock.clone(),
         path,
         hardware,
         muted,
@@ -195,6 +261,7 @@ fn playback(
         }
     });
     Hover {
+        clock,
         paused,
         frames,
         task,
@@ -232,6 +299,11 @@ fn gif_frames() -> Result<()> {
     );
     let (tx, rx) = bounded(1);
     let play = Play {
+        clock: Arc::new(Clock {
+            position: AtomicU64::new(0),
+            length: AtomicU64::new(0),
+            seek: AtomicU64::new(NONE),
+        }),
         path,
         hardware: false,
         muted: true,
@@ -387,6 +459,14 @@ pub struct Viewer {
     strip: gtk::ScrolledWindow,
     thumbs: RefCell<Vec<(gtk::Picture, gtk::Label)>>,
     play: gtk::Button,
+    /// Large button over the picture while nothing plays.
+    big: gtk::Button,
+    bar: gtk::Box,
+    time: gtk::Label,
+    timeline: gtk::Scale,
+    /// Rounded length from the preview, for containers that report none.
+    length: Cell<f64>,
+    moved: Cell<std::time::Instant>,
     player: RefCell<Option<Hover>>,
     items: Vec<Entry>,
     pub index: Cell<usize>,
@@ -433,8 +513,8 @@ impl Viewer {
         self.picture.set_paintable(seed.as_ref());
         (self.report)("Loading…");
         (self.select)(index, self.items[index].id);
-        set_icon(&self.play, "play", "Play (Space)");
-        self.play.set_visible(false);
+        self.playable(false);
+        self.length.set(0.);
         self.request();
     }
     pub fn step(self: &Rc<Self>, delta: isize) {
@@ -538,12 +618,15 @@ impl Viewer {
                 }
                 self.quality.set(edge);
                 self.original.set(edge.max(u.original));
-                self.play.set_visible(p.badge.is_some());
+                self.playable(p.badge.is_some());
+                self.length
+                    .set(p.badge.as_deref().and_then(seconds).unwrap_or(0.));
+                self.show_time(0., self.length.get());
                 self.picture.set_paintable(Some(&texture(&p)));
                 self.resize();
                 let limited = self.zoom.get() > 0. && self.original.get() > edge;
                 let text = match p.badge {
-                    Some(duration) => format!("{duration}   ·   Space to play"),
+                    Some(duration) => format!("{duration}   ·   Click to play"),
                     None if limited => {
                         format!("Showing {edge} px, full detail exceeds the viewer limit")
                     }
@@ -611,21 +694,77 @@ impl Viewer {
             self.request();
         }
     }
+    fn playable(&self, on: bool) {
+        self.bar.set_visible(on);
+        self.show_playing(false);
+        self.big.set_visible(on);
+    }
+    fn show_playing(&self, on: bool) {
+        let tip = if on { "Pause (Space)" } else { "Play (Space)" };
+        set_icon(&self.play, if on { "pause" } else { "play" }, tip);
+        self.big.set_visible(!on);
+        self.moved.set(std::time::Instant::now());
+    }
+    fn show_time(&self, at: f64, length: f64) {
+        self.timeline.set_range(0., length.max(0.1));
+        self.timeline.set_value(at);
+        let text = |s: f64| format!("{}:{:02}", s as u64 / 60, s as u64 % 60);
+        self.time
+            .set_label(&format!("{} / {}", text(at), text(length)));
+    }
+    /// Position and length in seconds while a file is loaded for playback.
+    pub fn clock(&self) -> Option<(f64, f64)> {
+        let player = self.player.borrow();
+        let c = &player.as_ref()?.clock;
+        let length = match c.length.load(Ordering::Relaxed) {
+            0 => self.length.get(),
+            ms => ms as f64 / 1000.,
+        };
+        Some((c.position.load(Ordering::Relaxed) as f64 / 1000., length))
+    }
+    pub fn seek(self: &Rc<Self>, to: f64) {
+        if self.player.borrow().is_none() {
+            self.toggle();
+        }
+        let Some((_, length)) = self.clock() else {
+            return;
+        };
+        let ms = (to.clamp(0., length) * 1000.) as u64;
+        if let Some(p) = self.player.borrow().as_ref() {
+            p.clock.position.store(ms, Ordering::Relaxed);
+            p.clock.seek.store(ms, Ordering::Relaxed);
+        }
+        self.tick();
+    }
+    pub fn skip(self: &Rc<Self>, by: f64) {
+        if let Some((at, _)) = self.clock() {
+            self.seek(at + by);
+        }
+    }
+    /// Follow playback, and fade the controls once the pointer rests.
+    fn tick(&self) {
+        if let Some((at, length)) = self.clock() {
+            self.show_time(at.min(length), length);
+        }
+        let playing = self
+            .player
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| !p.paused.load(Ordering::Relaxed));
+        let rest = playing && self.moved.get().elapsed() > Duration::from_millis(2500);
+        self.bar.set_opacity(if rest { 0. } else { 1. });
+    }
     pub fn toggle(self: &Rc<Self>) {
-        if !self.play.is_visible() {
+        if !self.bar.is_visible() {
             return;
         }
         if let Some(player) = self.player.borrow().as_ref() {
             let resume = player.paused.fetch_xor(true, Ordering::Relaxed);
-            set_icon(
-                &self.play,
-                if resume { "pause" } else { "play" },
-                "Play or pause (Space)",
-            );
+            self.show_playing(resume);
             (self.report)(if resume { "Playing" } else { "Paused" });
             return;
         }
-        set_icon(&self.play, "pause", "Pause (Space)");
+        self.show_playing(true);
         (self.report)("Playing");
         let weak = Rc::downgrade(self);
         let player = playback(
@@ -637,7 +776,7 @@ impl Viewer {
             move |error| {
                 if let Some(v) = weak.upgrade() {
                     (v.report)(&format!("Playback unavailable. {error}"));
-                    v.play.set_visible(false);
+                    v.playable(false);
                     // The failed stream has already stopped. Navigation drops
                     // its handle after this callback has left the main loop.
                 }
@@ -685,9 +824,23 @@ pub fn show(
     let play = icon_button("play", "Play (Space)");
     play.add_css_class("play");
     play.set_halign(gtk::Align::Center);
-    play.set_valign(gtk::Align::End);
+    play.set_valign(gtk::Align::Center);
     play.set_visible(false);
     over.add_overlay(&play);
+    let big = play;
+    let bar = hbox(10);
+    bar.add_css_class("player-bar");
+    bar.set_valign(gtk::Align::End);
+    bar.set_visible(false);
+    let play = icon_button("play", "Play (Space)");
+    let time = label("", &[]);
+    let timeline = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
+    timeline.set_hexpand(true);
+    timeline.update_property(&[gtk::accessible::Property::Label("Playback position")]);
+    bar.append(&play);
+    bar.append(&timeline);
+    bar.append(&time);
+    over.add_overlay(&bar);
     let steps = [
         ("previous", "Previous (←)", gtk::Align::Start, -1),
         ("next", "Next (→)", gtk::Align::End, 1),
@@ -722,6 +875,12 @@ pub fn show(
         strip,
         thumbs: Default::default(),
         play: play.clone(),
+        big: big.clone(),
+        bar,
+        time,
+        timeline: timeline.clone(),
+        length: Cell::new(0.),
+        moved: Cell::new(std::time::Instant::now()),
         player: Default::default(),
         items,
         index: Cell::new(index),
@@ -751,11 +910,36 @@ pub fn show(
             }
         });
     }
+    for b in [play, big] {
+        let weak = Rc::downgrade(&viewer);
+        b.connect_clicked(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.toggle();
+            }
+        });
+    }
     let weak = Rc::downgrade(&viewer);
-    play.connect_clicked(move |_| {
+    timeline.connect_change_value(move |_, _, to| {
         if let Some(v) = weak.upgrade() {
-            v.toggle();
+            v.seek(to);
         }
+        glib::Propagation::Stop
+    });
+    let motion = gtk::EventControllerMotion::new();
+    let weak = Rc::downgrade(&viewer);
+    motion.connect_motion(move |_, _, _| {
+        if let Some(v) = weak.upgrade() {
+            v.moved.set(std::time::Instant::now());
+        }
+    });
+    over.add_controller(motion);
+    let weak = Rc::downgrade(&viewer);
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let Some(v) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        v.tick();
+        glib::ControlFlow::Continue
     });
     let drag = gtk::GestureDrag::new();
     let origin = Rc::new(Cell::new((0., 0.)));
@@ -778,6 +962,16 @@ pub fn show(
             v.scroll.vadjustment().set_value(y - dy);
         }
     });
+    let weak = Rc::downgrade(&viewer);
+    drag.connect_drag_end(move |_, dx, dy| {
+        // A press that did not pan is a click.
+        if dx.abs() < 5.
+            && dy.abs() < 5.
+            && let Some(v) = weak.upgrade()
+        {
+            v.toggle();
+        }
+    });
     viewer.picture.add_controller(drag);
     // Wait for a real allocation before choosing decode and strip sizes.
     let weak = Rc::downgrade(&viewer);
@@ -788,6 +982,18 @@ pub fn show(
         }
     });
     viewer
+}
+
+/// Reads the `m:ss` preview badge.
+fn seconds(badge: &str) -> Option<f64> {
+    let (m, s) = badge.split_once(':')?;
+    Some(m.parse::<f64>().ok()? * 60. + s.parse::<f64>().ok()?)
+}
+
+#[test]
+fn badge_length() {
+    assert_eq!(seconds("1:08"), Some(68.));
+    assert_eq!(seconds("▶"), None);
 }
 
 #[test]

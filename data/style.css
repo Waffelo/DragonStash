@@ -65,9 +65,21 @@ gridview.rows .check {margin:2px;}
 .star:checked, .star {color:@ds_accent; background:none;}
 .tag-head {background:@ds_raised; padding:0 13px; min-height:28px; border-radius:0; font-weight:bold;}
 .inspector button.tag-head {min-height:28px; padding:0 13px 0 8px;}
-.tag-row button.tag {padding:0 13px 0 20px; min-height:24px; font-weight:normal; border-radius:0;}
-.tag-row .minus {opacity:0;}
-.tag-row:hover .minus, .tag-row .minus:focus {opacity:1;}
+.tag-wrap {padding:7px 13px 9px;}
+.tag-chip {background:@ds_raised; border-left:3px solid currentColor; border-radius:2px; padding:1px 7px; min-height:20px; min-width:0; font-weight:normal;}
+.tag-chip label {color:@ds_text;}
+.tag-chip label.subtle {color:@ds_dim;}
+.tag-chip.excluded label {text-decoration-line:line-through; color:@ds_dim;}
+.inspector .tag-chip {padding:0;}
+.inspector .tag-chip button {min-height:22px; padding:0 4px 0 7px; font-weight:normal; border-radius:0;}
+.inspector .tag-chip button.minus {min-width:12px; padding:0 5px 0 2px; opacity:0.45;}
+.inspector .tag-chip button.minus:hover, .inspector .tag-chip button.minus:focus {opacity:1;}
+.tag-other {color:@ds_dim;} .tag-contributor {color:#c9c9c9;} .tag-lore {color:#6fb59a;} .tag-meta {color:#dddddd;} .tag-invalid {color:@ds_bad;}
+.light .tag-contributor, .light .tag-meta {color:#555555;}
+.player-bar {background:alpha(black,0.72); color:white; border-radius:4px; margin:12px; padding:3px 12px 3px 5px; transition:opacity 200ms;}
+.player-bar scale {padding:6px 0;}
+.avatar-frame {border-radius:3px;}
+.status progressbar trough, .status progressbar progress {min-height:4px;}
 .tag-artist {color:#f0958f;} .tag-species {color:#eeb765;} .tag-general {color:#84b9ee;}
 .tag-character {color:#8bcf8f;} .tag-copyright {color:#d79be8;} .tag-personal {color:@ds_accent;}
 .light .tag-artist {color:#a8322b;} .light .tag-species {color:#85530a;} .light .tag-general {color:#1d5c9c;}

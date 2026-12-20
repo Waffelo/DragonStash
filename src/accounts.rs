@@ -1,6 +1,7 @@
 //! Account settings and the sync clock. API keys never reach the database.
 use super::{Library, sync::Options};
 use anyhow::{Result, ensure};
+use std::path::PathBuf;
 
 /// Full scans are the only ones allowed to infer removals.
 const FULL_EVERY: i64 = 7 * 86400;
@@ -115,11 +116,33 @@ impl Library {
     /// Favorites, queue history and media remain browsable.
     pub async fn remove_account(&self, name: &str) -> Result<()> {
         self.writable()?;
+        if let Some(path) = self.avatar(name) {
+            let _ = std::fs::remove_file(path);
+        }
         sqlx::query("DELETE FROM accounts WHERE account=?")
             .bind(name)
             .execute(&self.db)
             .await?;
         Ok(())
+    }
+
+    fn avatar_prefix(name: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(name))[..16].to_owned()
+    }
+    pub fn avatar_slot(&self, name: &str) -> (PathBuf, String) {
+        (
+            self.file.with_file_name("avatars"),
+            Self::avatar_prefix(name),
+        )
+    }
+    pub fn avatar(&self, name: &str) -> Option<PathBuf> {
+        let (dir, prefix) = self.avatar_slot(name);
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
     }
 
     /// Returns false if another window claimed the same slot first.

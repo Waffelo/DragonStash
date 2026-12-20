@@ -40,6 +40,7 @@ struct Groups {
     accounts: Vec<library::accounts::Account>,
     history: Vec<library::sync::Run>,
     waiting: i64,
+    avatars: std::collections::HashMap<String, PathBuf>,
     free: u64,
 }
 struct State {
@@ -90,12 +91,23 @@ enum Event {
     Done(Option<String>),
 }
 
+fn avatars(
+    db: &library::Library,
+    accounts: &[library::accounts::Account],
+) -> std::collections::HashMap<String, PathBuf> {
+    accounts
+        .iter()
+        .filter_map(|a| Some((a.name.clone(), db.avatar(&a.name)?)))
+        .collect()
+}
 async fn groups(db: &library::Library, root: &std::path::Path) -> anyhow::Result<Groups> {
     let counts = db.counts().await?;
+    let accounts = db.accounts().await?;
     Ok(Groups {
+        avatars: avatars(db, &accounts),
         collections: db.collections().await?,
         searches: db.searches().await?,
-        accounts: db.accounts().await?,
+        accounts,
         history: db.history(50).await?,
         waiting: counts.iter().filter(|c| c.0 != "done").map(|c| c.1).sum(),
         free: rustix::fs::statvfs(root).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize)),
@@ -207,7 +219,7 @@ impl Explorer {
                             s.pages.remove_all();
                             s.root.replace(Some(root.clone()));
                             s.groups.replace(Groups::default());
-                            s.get::<gtk::SearchEntry>("search").set_text("");
+                            s.search.set_query("");
                             s.go(Page::Library(View::All));
                             s.filter();
                         }
@@ -297,7 +309,7 @@ impl Explorer {
 
     fn filter(&self) {
         self.reset_generation();
-        let matches = search::predicate(&self.get::<gtk::SearchEntry>("search").text());
+        let matches = search::predicate(&self.search.query());
         let view = match self.page.get() {
             Page::Library(v) => v,
             _ => View::All,
@@ -396,6 +408,10 @@ impl Explorer {
         self.show_status();
     }
     fn show_status(&self) {
+        let bar = self.get::<gtk::ProgressBar>("sync_bar");
+        let part = self.sync.part.get().filter(|_| self.sync.running.get());
+        bar.set_visible(part.is_some());
+        bar.set_fraction(part.unwrap_or(0.).clamp(0., 1.));
         let groups = self.groups.borrow();
         let running = self.sync.running.get();
         let last = groups.history.first();
@@ -577,7 +593,7 @@ impl Explorer {
             }
             self.get::<gtk::ToggleButton>(toggle).set_active(!narrow);
         }
-        self.get::<gtk::SearchEntry>("search")
+        self.get::<gtk::Box>("search_box")
             .set_width_request(if narrow { 120 } else { 440 });
         self.chrome();
     }
@@ -745,8 +761,14 @@ impl Explorer {
             .is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::TextView>());
         let control = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let viewing = self.viewer.borrow().clone();
+        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+        let key = if control { key.to_lower() } else { key };
+        let flip = |id: &str| {
+            let b = self.get::<gtk::ToggleButton>(id);
+            b.set_active(!b.is_active());
+        };
         match key {
-            gdk::Key::f if control => {
+            gdk::Key::f | gdk::Key::l if control => {
                 if !matches!(self.page.get(), Page::Library(_)) || viewing.is_some() {
                     self.go(Page::Library(View::All));
                 }
@@ -754,17 +776,36 @@ impl Explorer {
             }
             gdk::Key::o if control => self.choose_stash(),
             gdk::Key::i if control => self.import(),
-            gdk::Key::comma if control => self.go(Page::Preferences),
-            gdk::Key::F5 => self.refresh(),
-            gdk::Key::F9 | gdk::Key::F10 => {
-                let id = if key == gdk::Key::F9 {
-                    "nav_toggle"
-                } else {
-                    "details_toggle"
-                };
-                let b = self.get::<gtk::ToggleButton>(id);
-                b.set_active(!b.is_active());
+            gdk::Key::s if control => self.run_task(engine::Task::Sync {
+                account: None,
+                full: false,
+            }),
+            gdk::Key::d if control => {
+                let rows = self.chosen();
+                self.star(!rows.iter().all(|o| item(o).starred));
             }
+            gdk::Key::w | gdk::Key::q if control => window.close(),
+            gdk::Key::comma if control => self.go(Page::Preferences),
+            gdk::Key::plus | gdk::Key::equal | gdk::Key::minus | gdk::Key::_0 if control => {
+                let step = match key {
+                    gdk::Key::_0 => 0,
+                    gdk::Key::minus => -1,
+                    _ => 1,
+                };
+                if let Some(v) = viewing {
+                    v.zoom([0.8, 0., 1.25][(step + 1) as usize]);
+                } else {
+                    self.configure(|c| c.tile = if step == 0 { 172 } else { c.tile + step * 12 });
+                }
+            }
+            gdk::Key::r if control => self.refresh(),
+            gdk::Key::F5 => self.refresh(),
+            gdk::Key::b if control => flip("nav_toggle"),
+            gdk::Key::F9 => flip("nav_toggle"),
+            gdk::Key::Return if mods.contains(gdk::ModifierType::ALT_MASK) => {
+                flip("details_toggle")
+            }
+            gdk::Key::F10 => flip("details_toggle"),
             gdk::Key::F11 => self.fullscreen(),
             _ => {
                 let Some(v) = viewing.filter(|_| !typing && !control) else {
@@ -774,6 +815,8 @@ impl Explorer {
                     gdk::Key::Escape if window.is_fullscreen() => window.unfullscreen(),
                     gdk::Key::Escape => self.close_viewer(),
                     gdk::Key::f => self.fullscreen(),
+                    gdk::Key::Left if shift => v.skip(-5.),
+                    gdk::Key::Right if shift => v.skip(5.),
                     gdk::Key::Left => v.step(-1),
                     gdk::Key::Right => v.step(1),
                     gdk::Key::space => v.toggle(),
@@ -796,10 +839,10 @@ impl Explorer {
         brand.append(&logo);
         brand.append(&label("DragonStash", &["brand-name"]));
         for (id, name, tip) in [
-            ("nav_toggle", "sidebar", "Library sidebar (F9)"),
-            ("refresh", "sync", "Refresh library (F5)"),
+            ("nav_toggle", "sidebar", "Library sidebar (Ctrl+B)"),
+            ("refresh", "sync", "Refresh library (Ctrl+R)"),
             ("filter_help", "filter", "Search filters"),
-            ("details_toggle", "inspector", "Inspector (F10)"),
+            ("details_toggle", "inspector", "Inspector (Alt+Enter)"),
             ("menu", "menu", "Main menu"),
         ] {
             set_icon(&self.get::<gtk::Widget>(id), name, tip);
@@ -917,19 +960,24 @@ impl Explorer {
         self.get::<gtk::SearchEntry>("search")
             .connect_search_changed(move |_| s.filter());
         let s = self.clone();
+        self.search.connect_changed(move || s.filter());
+        let s = self.clone();
+        self.get::<gtk::Button>("connection_button")
+            .connect_clicked(move |_| s.go(Page::Sync));
+        let s = self.clone();
         self.get::<gtk::Button>("filter_help")
             .connect_clicked(move |b| {
-                let entry = s.get::<gtk::SearchEntry>("search");
                 let add = |text: &'static str, what: &str| -> Choice {
-                    let entry = entry.clone();
+                    let search = s.search.clone();
                     (
                         "filter",
                         format!("{text}   {what}"),
                         Box::new(move || {
-                            let old = entry.text();
-                            entry.set_text(format!("{} {text}", old.trim()).trim());
-                            entry.grab_focus();
-                            entry.set_position(-1);
+                            if text.ends_with(':') {
+                                search.begin(text);
+                            } else {
+                                search.add(text);
+                            }
                         }),
                     )
                 };
@@ -1082,7 +1130,11 @@ fn show(app: Option<&adw::Application>) -> Explorer {
     let filtered = gtk::SortListModel::new(Some(matched), None::<gtk::Sorter>);
     let selection = gtk::MultiSelection::new(Some(filtered.clone()));
     let inspector = inspector::Inspector::new(&ui);
-    let search = search::install(&ui.object("search").unwrap(), &inspector.tags);
+    let search = search::install(
+        &ui.object("search").unwrap(),
+        &ui.object("search_box").unwrap(),
+        &inspector.tags,
+    );
     let cache_dir = if cfg!(test) {
         std::env::temp_dir().join(format!("dragonstash-test-{}/cache", std::process::id()))
     } else {

@@ -143,6 +143,9 @@ pub struct Progress {
     pub id: i64,
     pub bytes: u64,
     pub total: u64,
+    /// Position in this run.
+    pub file: i64,
+    pub files: i64,
     pub speed: f64,
 }
 
@@ -658,6 +661,11 @@ impl Library {
         let attempt: i64 = sqlx::query_scalar("SELECT coalesce(max(attempt),0)+1 FROM transfers")
             .fetch_one(&self.db)
             .await?;
+        let files: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.status NOT IN ('done','held') AND f.active=1")
+            .bind(&p.data.account)
+            .fetch_one(&self.db)
+            .await?;
+        let mut file = 0;
         let mut swept = HashSet::new();
         loop {
             let job:Option<JobRow>=sqlx::query_as("SELECT t.id,t.filename,t.digest,t.variant,t.size,f.record FROM transfers t JOIN favorites f USING(account,post_id) WHERE t.account=? AND t.attempt<? AND t.status NOT IN ('done','held') AND f.active=1 ORDER BY t.priority DESC,t.id LIMIT 1").bind(&p.data.account).bind(attempt).fetch_optional(&self.db).await?;
@@ -666,6 +674,7 @@ impl Library {
             };
             let post: Post = serde_json::from_str(&record)?;
             let (kind, asset) = post.asset(variant == "sample");
+            file += 1;
             sqlx::query("UPDATE transfers SET attempt=? WHERE id=?")
                 .bind(attempt)
                 .bind(id)
@@ -710,6 +719,8 @@ impl Library {
                         id,
                         bytes,
                         total: asset.size,
+                        file,
+                        files: files.max(file),
                         speed: bytes as f64 / start.elapsed().as_secs_f64().max(0.001),
                     })
                 };

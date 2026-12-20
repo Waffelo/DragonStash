@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
-adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_7"] }
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread","macros","time","net"] }
 async-channel = "2"

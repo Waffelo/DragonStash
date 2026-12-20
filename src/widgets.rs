@@ -96,6 +96,7 @@ fn shape(name: &str) -> &'static str {
         "menu" => "M4 7h16 M4 12h16 M4 17h16",
         "filter" => "M3 6h10 M17 6h4 M15 4v4 M3 12h4 M11 12h10 M9 10v4 M3 18h8 M15 18h6 M13 16v4",
         "sort" => "M7 4v16 M3.5 16.5l3.5 3.5l3.5 -3.5 M13 5h8 M13 10h6 M13 15h4",
+        "search" => "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0 -13z M15.5 15.5l5 5",
         "plus" => "M12 5v14 M5 12h14",
         "minus" => "M5 12h14",
         "close" => "M6 6l12 12 M18 6l-12 12",
@@ -218,7 +219,12 @@ pub fn card(parent: &gtk::Box, title: &str) -> gtk::Box {
     parent.append(&card);
     card
 }
-pub fn row(card: &gtk::Box, title: &str, subtitle: &str, control: &impl IsA<gtk::Widget>) {
+pub fn row(
+    card: &gtk::Box,
+    title: &str,
+    subtitle: &str,
+    control: &impl IsA<gtk::Widget>,
+) -> gtk::Box {
     let r = hbox(12);
     r.add_css_class("setting");
     let text = vbox(2);
@@ -240,6 +246,7 @@ pub fn row(card: &gtk::Box, title: &str, subtitle: &str, control: &impl IsA<gtk:
         .update_property(&[gtk::accessible::Property::Label(title)]);
     r.append(control);
     card.append(&r);
+    r
 }
 pub fn toggle(on: bool, changed: impl Fn(bool) + 'static) -> gtk::Switch {
     let s = gtk::Switch::builder().active(on).build();

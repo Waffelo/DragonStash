@@ -34,6 +34,8 @@ struct Active {
 pub struct Sync {
     stop: RefCell<Arc<AtomicBool>>,
     pub running: Cell<bool>,
+    /// Share of the whole run that is done, if known.
+    pub part: Cell<Option<f64>>,
     resume: Cell<bool>,
     pub stage: RefCell<String>,
     pub failed: RefCell<Option<String>>,
@@ -70,7 +72,22 @@ impl Explorer {
             while let Ok(event) = rx.recv().await {
                 match event {
                     Event::Stage(text) => {
+                        s.sync.part.set(None);
                         s.sync.stage.replace(text);
+                        s.show_status();
+                    }
+                    Event::Scan(n, total) => {
+                        s.sync.part.set(total.map(|t| n as f64 / t.max(1) as f64));
+                        s.sync.stage.replace(match total {
+                            Some(t) => format!(
+                                "Checking favorites   ·   {} of {}",
+                                thousands(n),
+                                thousands(t.max(n))
+                            ),
+                            None => {
+                                format!("Checking new favorites   ·   {} checked", thousands(n))
+                            }
+                        });
                         s.show_status();
                     }
                     Event::Progress(p) => s.show_progress(p),
@@ -128,15 +145,17 @@ impl Explorer {
                     db.accounts().await?,
                     db.counts().await?,
                     db.history(50).await?,
+                    crate::avatars(db, &db.accounts().await?),
                 ))
             })
             .await;
             match facts {
-                Ok((accounts, counts, history)) => {
+                Ok((accounts, counts, history, avatars)) => {
                     let mut g = s.groups.borrow_mut();
                     g.waiting = counts.iter().filter(|c| c.0 != "done").map(|c| c.1).sum();
                     g.accounts = accounts;
                     g.history = history;
+                    g.avatars = avatars;
                 }
                 Err(e) => return s.notice(&e),
             }
@@ -152,10 +171,15 @@ impl Explorer {
     fn show_progress(&self, p: Progress) {
         let changed = self.sync.progress.borrow().as_ref().map(|o| o.id) != Some(p.id);
         self.sync.stage.replace(format!(
-            "Downloading   ·   {}/s   ·   {} remaining in this file",
-            bytes(p.speed as u64),
-            bytes(p.total.saturating_sub(p.bytes))
+            "Downloading file {} of {}   ·   {}/s",
+            thousands(p.file),
+            thousands(p.files),
+            bytes(p.speed as u64)
         ));
+        let current = p.bytes as f64 / p.total.max(1) as f64;
+        self.sync
+            .part
+            .set(Some((p.file as f64 - 1. + current) / p.files.max(1) as f64));
         self.sync.progress.replace(Some(p));
         self.show_status();
         if changed {
@@ -815,9 +839,25 @@ impl Explorer {
     }
     fn account_head(&self, a: &Account) -> gtk::Box {
         let h = hbox(16);
-        let mark = icon("logo");
-        mark.add_css_class("account-mark");
-        h.append(&mark);
+        let avatar = self.groups.borrow().avatars.get(&a.name).cloned();
+        if let Some(path) = avatar {
+            let (frame, picture) = thumb(44);
+            frame.add_css_class("avatar-frame");
+            if self.settings.borrow().blur > 0 {
+                picture.add_css_class("blurred");
+            }
+            h.append(&frame);
+            glib::spawn_future_local(async move {
+                let preview = gio::spawn_blocking(move || media::decode(&path, 128)).await;
+                if let Ok(Ok(p)) = preview {
+                    picture.set_paintable(Some(&viewer::texture(&p)));
+                }
+            });
+        } else {
+            let mark = icon("logo");
+            mark.add_css_class("account-mark");
+            h.append(&mark);
+        }
         let t = vbox(4);
         t.set_valign(gtk::Align::Center);
         let name = label(&title(a), &["post-title"]);
@@ -1141,7 +1181,27 @@ pub fn smoke(s: &Explorer, provider: PathBuf, wait: &dyn Fn()) {
     assert_eq!(s.groups.borrow().history[0].status, "complete");
     assert_eq!(s.groups.borrow().waiting, 0);
     assert_eq!(s.model.n_items(), 5);
+    let account = s.groups.borrow().accounts[0].name.clone();
+    let picture = std::fs::read_dir(s.root.borrow().as_ref().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "png"))
+        .unwrap();
+    s.groups.borrow_mut().avatars.insert(account, picture);
+    s.show_sync(0);
+    s.sync.running.set(true);
+    s.show_progress(Progress {
+        id: 1,
+        bytes: 50,
+        total: 100,
+        file: 12,
+        files: 345,
+        speed: 3e6,
+    });
     crate::shot(s, "sync");
+    s.sync.running.set(false);
+    s.sync.progress.take();
     s.show_sync(1);
     crate::shot(s, "accounts");
     s.go(Page::Downloads);

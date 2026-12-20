@@ -30,6 +30,8 @@ pub enum Task {
 pub enum Event {
     Stage(String),
     Progress(Progress),
+    /// Favorites read so far, with the total when a full scan knows it.
+    Scan(usize, Option<usize>),
     /// The queue or history changed.
     Changed,
     /// True if media may have changed.
@@ -52,6 +54,7 @@ async fn provider(
     scan: bool,
     full: bool,
     stop: &AtomicBool,
+    send: &impl Fn(Event),
 ) -> Result<Provider> {
     if !a.remote {
         let mut p = Provider::open(Path::new(&a.source))
@@ -63,8 +66,11 @@ async fn provider(
         p.quick = !full;
         return Ok(p);
     }
+    let (dir, prefix) = db.avatar_slot(&a.name);
+    let slot = (dir.as_path(), prefix.as_str());
+    let report = |n, total| send(Event::Scan(n, total));
     if !scan {
-        return Provider::connect(&a.source, None, None, stop).await;
+        return Provider::connect(&a.source, None, None, stop, slot, &report).await;
     }
     let name = a.name.clone();
     let key = tokio::task::spawn_blocking(move || secrets::load(&name)).await??;
@@ -73,7 +79,7 @@ async fn provider(
     } else {
         Some(db.known(&a.name).await?)
     };
-    Provider::connect(&a.source, Some(&key), known.as_ref(), stop).await
+    Provider::connect(&a.source, Some(&key), known.as_ref(), stop, slot, &report).await
 }
 
 async fn run(
@@ -117,7 +123,7 @@ async fn run(
             if scan {
                 send(Event::Stage(format!("Checking favorites for {}", a.source)));
             }
-            let p = provider(&db, a, scan, full, stop).await?;
+            let p = provider(&db, a, scan, full, stop, send).await?;
             if scan {
                 db.reconcile(&p, &o, stop).await?;
                 db.synced(&a.name, now(), full).await?;
@@ -172,7 +178,7 @@ pub fn start(
             .and_then(|rt| {
                 rt.block_on(run(&root, task, &files, &stop, &|e| {
                     // Drop progress rather than stall a transfer on a busy UI.
-                    if matches!(e, Event::Progress(_)) {
+                    if matches!(e, Event::Progress(_) | Event::Scan(..)) {
                         let _ = tx.try_send(e);
                     } else {
                         let _ = tx.send_blocking(e);

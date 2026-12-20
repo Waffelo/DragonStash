@@ -47,6 +47,36 @@ struct Score {
     total: i64,
 }
 
+#[derive(Deserialize)]
+struct Profile {
+    name: String,
+    #[serde(default)]
+    avatar_id: Option<i64>,
+    #[serde(default)]
+    favorite_count: Option<usize>,
+}
+#[derive(Deserialize)]
+struct Thumbnail {
+    #[serde(default)]
+    preview_url: Option<String>,
+}
+
+async fn read(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    ensure!(
+        response.status() == StatusCode::OK,
+        "Unexpected provider response"
+    );
+    let mut data = Vec::new();
+    while let Some(bytes) = response.chunk().await? {
+        ensure!(
+            data.len() + bytes.len() <= limit,
+            "Provider reply exceeds limit"
+        );
+        data.extend_from_slice(&bytes);
+    }
+    Ok(data)
+}
+
 fn delay(value: Option<&header::HeaderValue>) -> Option<Duration> {
     let s = value?.to_str().ok()?;
     if let Ok(seconds) = s.parse() {
@@ -170,17 +200,89 @@ impl ClientSession {
         }
         bail!("Provider busy. Retry later.")
     }
+    async fn json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &[(&str, &str)],
+        key: &str,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        let mut url = Url::parse(&self.api)?;
+        url.path_segments_mut()
+            .ok()
+            .context("Invalid address")?
+            .clear()
+            .extend(path);
+        let request = || {
+            self.client
+                .get(url.clone())
+                .basic_auth(&self.user, Some(key))
+                .query(query)
+        };
+        let data = read(self.get(request, stop).await?, 1 << 20).await?;
+        Ok(serde_json::from_slice(&data)?)
+    }
+    async fn profile(&self, key: &str, stop: &AtomicBool) -> Result<Profile> {
+        let page = format!("{}.json", self.user);
+        let p: Profile = self.json(&["users", &page], &[], key, stop).await?;
+        // An all-digit name could be looked up as another user's ID.
+        ensure!(
+            p.name.eq_ignore_ascii_case(&self.user),
+            "Unexpected profile"
+        );
+        Ok(p)
+    }
+    async fn avatar_url(&self, post: i64, key: &str, stop: &AtomicBool) -> Result<Option<String>> {
+        let page = format!("{post}.json");
+        let t: Thumbnail = self
+            .json(&["posts", &page], &[("mode", "thumbnail")], key, stop)
+            .await?;
+        Ok(t.preview_url)
+    }
+    /// Keep one small picture per account, fetched again only when it changes.
+    async fn save_avatar(
+        &self,
+        (dir, prefix): (&Path, &str),
+        post: Option<i64>,
+        key: &str,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let name = post.map(|id| format!("{prefix}-{id}"));
+        if let Some(name) = &name
+            && !dir.join(name).exists()
+            && let Some(url) = self.avatar_url(post.unwrap_or(0), key, stop).await?
+        {
+            let url = check_url(&url)?;
+            let data = read(
+                self.get(|| self.client.get(url.clone()), stop).await?,
+                4 << 20,
+            )
+            .await?;
+            fs::create_dir_all(dir)?;
+            let mut tmp = NamedTempFile::new_in(dir)?;
+            tmp.write_all(&data)?;
+            tmp.persist(dir.join(name))?;
+        }
+        for entry in fs::read_dir(dir)?.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if file.starts_with(prefix) && Some(&file) != name.as_ref() {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
     async fn favorites(
         &self,
         key: &str,
         known: Option<&HashSet<i64>>,
         stop: &AtomicBool,
+        report: &impl Fn(usize),
     ) -> Result<Vec<Post>> {
         ensure!(!key.is_empty(), "Enter the API key");
         let mut posts = Vec::new();
         let mut seen = HashSet::new();
         for page in 1..=100 {
-            let mut response = self
+            let response = self
                 .get(
                     || {
                         self.client
@@ -192,18 +294,7 @@ impl ClientSession {
                     stop,
                 )
                 .await?;
-            ensure!(
-                response.status() == StatusCode::OK,
-                "Unexpected favorites response"
-            );
-            let mut data = Vec::new();
-            while let Some(bytes) = response.chunk().await? {
-                ensure!(
-                    data.len() + bytes.len() <= 16 * 1024 * 1024,
-                    "Provider page exceeds limit"
-                );
-                data.extend_from_slice(&bytes);
-            }
+            let data = read(response, 16 << 20).await?;
             let records = serde_json::from_slice::<Vec<Record>>(&data)
                 .context("e621 sent a reply this version does not understand")?;
             if records.is_empty() {
@@ -246,6 +337,7 @@ impl ClientSession {
                     unavailable,
                 });
             }
+            report(posts.len());
             if familiar {
                 return Ok(posts);
             }
@@ -345,10 +437,23 @@ impl Provider {
         key: Option<&str>,
         known: Option<&HashSet<i64>>,
         stop: &AtomicBool,
+        avatars: (&Path, &str),
+        report: &impl Fn(usize, Option<usize>),
     ) -> Result<Self> {
         let client = ClientSession::new(user)?;
         let posts = match key {
-            Some(key) => client.favorites(key, known, stop).await?,
+            Some(key) => {
+                // Decoration and a total for the progress bar. The scan itself
+                // reports any real connection problem.
+                let mut total = None;
+                if let Ok(p) = client.profile(key, stop).await {
+                    let _ = client.save_avatar(avatars, p.avatar_id, key, stop).await;
+                    total = p.favorite_count.filter(|_| known.is_none());
+                }
+                let report = |n| report(n, total);
+                report(0);
+                client.favorites(key, known, stop, &report).await?
+            }
             None => vec![],
         };
         Ok(Self {
@@ -380,8 +485,11 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 assert!(
-                    line.starts_with("GET /favorites.json?page=")
-                        && line.contains("&mode=extended ")
+                    line.starts_with("GET /users/fixture.json ")
+                        || line.starts_with("GET /posts/7.json?mode=thumbnail ")
+                        || (line.starts_with("GET /favorites.json?page=")
+                            && line.contains("&mode=extended ")),
+                    "{line}"
                 );
                 loop {
                     line.clear();
@@ -405,10 +513,10 @@ mod tests {
             ),
             ("200 OK", r#"[]"#),
         ])?;
-        assert_eq!(c.favorites("fixture", None, &stop).await?.len(), 1);
+        assert_eq!(c.favorites("fixture", None, &stop, &|_| {}).await?.len(), 1);
         let c = server(vec![("401 Unauthorized", "")])?;
         assert!(
-            c.favorites("fixture", None, &stop)
+            c.favorites("fixture", None, &stop, &|_| {})
                 .await
                 .unwrap_err()
                 .to_string()
@@ -437,9 +545,9 @@ mod tests {
             ),
             ("200 OK", "[]"),
         ])?;
-        assert!(flash.favorites("fixture", None, &stop).await?[0].unavailable);
+        assert!(flash.favorites("fixture", None, &stop, &|_| {}).await?[0].unavailable);
         let posts = c
-            .favorites("fixture", Some(&HashSet::from([4])), &stop)
+            .favorites("fixture", Some(&HashSet::from([4])), &stop, &|_| {})
             .await?;
         assert_eq!(posts.len(), 2);
         assert!(posts[0].unavailable && !posts[1].unavailable);
@@ -528,6 +636,33 @@ mod tests {
             server.join().unwrap(),
             ["", "bytes=2000-", "bytes=10-", "bytes=7-"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_gives_total_and_a_checked_avatar() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let c = server(vec![
+            (
+                "200 OK",
+                r#"{"id":3,"name":"Fixture","avatar_id":7,"favorite_count":250}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"id":7,"preview_url":"https://elsewhere.example/data/a.jpg"}"#,
+            ),
+        ])?;
+        let p = c.profile("fixture", &stop).await?;
+        assert_eq!((p.avatar_id, p.favorite_count), (Some(7), Some(250)));
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("me-5"), b"old")?;
+        let save = |id| c.save_avatar((dir.path(), "me"), id, "fixture", &stop);
+        // A foreign address is refused and the old picture stays.
+        assert!(save(Some(7)).await.is_err());
+        assert!(dir.path().join("me-5").exists());
+        save(Some(5)).await?;
+        save(None).await?;
+        assert!(!dir.path().join("me-5").exists());
         Ok(())
     }
 }

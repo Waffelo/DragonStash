@@ -111,14 +111,18 @@ fn explorer_smoke() {
     wait();
     assert_eq!(s.filtered.n_items(), 2);
     s.go(Page::Library(View::All));
+    // A known word becomes a colored tag, an unknown one stays a name search.
     let entry = s.get::<gtk::SearchEntry>("search");
-    entry.set_text("tag:my_pick tag:moon -tag:sun");
+    entry.set_text("moon -tag:sun tag:my_pick ");
     wait();
     assert_eq!(
         (s.filtered.n_items(), name().as_str()),
         (1, "Summit 0297.png")
     );
-    entry.set_text("");
+    assert_eq!(s.search.query(), "tag:moon -tag:sun tag:my_pick");
+    assert!(entry.text().is_empty());
+    shot(&s, "search");
+    s.search.set_query("");
     wait();
     adj.set_value(900.);
     s.selection.select_item(20, true);
@@ -196,6 +200,39 @@ fn explorer_smoke() {
     wait();
     wait();
     s.exercise_hover();
+    s.configure(|c| c.autoplay = true);
+    pump(1200, || false);
+    assert_eq!(s.tiles.auto.borrow().len(), 2);
+    let film = (0..2)
+        .find(|&i| s.at(i).unwrap().path.extension().unwrap() == "webm")
+        .unwrap();
+    s.open_viewer(film);
+    wait();
+    assert!(s.tiles.auto.borrow().is_empty());
+    let v = s.viewer.borrow().clone().unwrap();
+    assert!(v.clock().is_none());
+    v.toggle();
+    pump(700, || false);
+    let (at, length) = v.clock().unwrap();
+    assert!(at > 0. && (0.9..1.3).contains(&length), "{at} of {length}");
+    v.toggle();
+    pump(200, || false);
+    v.seek(0.6);
+    pump(400, || false);
+    let (at, _) = v.clock().unwrap();
+    assert!((at - 0.6).abs() < 0.11, "paused seek landed at {at}");
+    shot(&s, "player");
+    s.close_viewer();
+    s.configure(|c| c.autoplay = false);
+    wait();
+    s.key(gdk::Key::plus, gdk::ModifierType::CONTROL_MASK);
+    assert_eq!(s.settings.borrow().tile, 184);
+    s.key(gdk::Key::_0, gdk::ModifierType::CONTROL_MASK);
+    s.key(gdk::Key::r, gdk::ModifierType::CONTROL_MASK);
+    assert!(s.working.get());
+    wait();
+    s.get::<gtk::Button>("connection_button").emit_clicked();
+    assert_eq!(s.page.get(), Page::Sync);
     let provider = dir.path().join("provider");
     fixtures(&provider, &["--provider", "--count", "3"]);
     syncing::smoke(&s, provider, &wait);
@@ -287,15 +324,12 @@ fn large_library() {
     let mut queries = vec![];
     for text in ["tag:tag_0042", "tag:tag_0042 -tag:tag_0100", "m/0000", ""] {
         // Median of seven, alternating with the full list like real typing.
-        let entry = s.get::<gtk::SearchEntry>("search");
         let mut times = vec![];
         for _ in 0..7 {
-            entry.set_text("");
-            s.filter();
+            s.search.set_query("");
             pump(250, || false);
-            entry.set_text(text);
             let at = Instant::now();
-            s.filter();
+            s.search.set_query(text);
             times.push(at.elapsed().as_millis());
             pump(250, || false);
         }

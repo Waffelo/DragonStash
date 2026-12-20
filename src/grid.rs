@@ -3,6 +3,8 @@ use crate::widgets::*;
 use scheduler::{Job, Motion, Request, Source, Ticket};
 use std::collections::HashMap;
 
+pub const AUTOPLAY: usize = 8;
+
 #[derive(Default)]
 pub struct Tiles {
     pub bound: RefCell<HashMap<usize, Binding>>,
@@ -11,6 +13,8 @@ pub struct Tiles {
     motion: Cell<Motion>,
     settle: RefCell<Option<glib::SourceId>>,
     hover: RefCell<Option<(usize, viewer::Hover)>>,
+    /// Looping tiles, limited to AUTOPLAY at once.
+    pub auto: RefCell<HashMap<usize, (Ticket, viewer::Hover)>>,
     pointer: Cell<Option<usize>>,
     pressure: Cell<bool>,
     rebuild: Cell<Option<u32>>,
@@ -243,7 +247,7 @@ impl Explorer {
             badge.set_label(if gif { "GIF" } else { "▶" });
             let moving = row.kind() != library::Kind::Image && !row.missing;
             b.moving = moving;
-            b.badged = !list && if gif { cfg.gif_badges } else { cfg.durations };
+            b.badged = !list;
             badge.set_visible(moving && b.badged);
             let name: gtk::Label = inner(&o, 4);
             let file = row.path.file_name().unwrap_or_default().to_string_lossy();
@@ -285,6 +289,7 @@ impl Explorer {
             if s.tiles.pointer.get() == Some(id) {
                 s.stop_hover();
             }
+            s.tiles.auto.borrow_mut().remove(&id);
             if let Some(tile) = s.tiles.bound.borrow_mut().remove(&id) {
                 tile.picture.set_paintable(gdk::Paintable::NONE);
             }
@@ -322,7 +327,20 @@ impl Explorer {
         let s = self.clone();
         grid.connect_scale_factor_notify(move |_| s.schedule());
         let s = self.clone();
-        grid.connect_unmap(move |_| s.stop_hover());
+        grid.connect_unmap(move |_| {
+            s.stop_hover();
+            let tiles = std::mem::take(&mut *s.tiles.auto.borrow_mut());
+            for (id, _) in tiles {
+                if let Some(b) = s.tiles.bound.borrow().get(&id) {
+                    b.picture.set_paintable(b.texture.as_ref());
+                }
+            }
+        });
+        let s = self.clone();
+        grid.connect_map(move |_| s.schedule());
+        let s = self.clone();
+        self.get::<adw::ApplicationWindow>("window")
+            .connect_suspended_notify(move |_| s.schedule());
         let s = self.clone();
         self.get::<adw::ApplicationWindow>("window")
             .connect_is_active_notify(move |w| {
@@ -348,6 +366,57 @@ impl Explorer {
             });
         });
     }
+    /// Play the first visible animations and stop those that left the view.
+    fn autoplay(&self, gallery: &gtk::ScrolledWindow) {
+        let window = self.get::<adw::ApplicationWindow>("window");
+        let on = {
+            let cfg = self.settings.borrow();
+            cfg.autoplay
+                && !cfg.list
+                && gallery.is_mapped()
+                && !window.is_suspended()
+                && gtk::Settings::default().unwrap().is_gtk_enable_animations()
+        };
+        let bound = self.tiles.bound.borrow();
+        let hovered = self.tiles.hover.borrow().as_ref().map(|h| h.0);
+        let mut seen = vec![];
+        for (&id, b) in bound.iter().filter(|_| on) {
+            if id == 0 || !b.moving || b.failed || b.quality == 0 || hovered == Some(id) {
+                continue;
+            }
+            if let Some(r) = b.picture.compute_bounds(gallery)
+                && r.height() > 1.
+                && r.y() + r.height() > 0.
+                && r.y() < gallery.height() as f32
+            {
+                seen.push((r.y() as i32, r.x() as i32, id));
+            }
+        }
+        seen.sort_unstable();
+        seen.truncate(AUTOPLAY);
+        let mut auto = self.tiles.auto.borrow_mut();
+        auto.retain(|id, (ticket, _)| {
+            let Some(b) = bound.get(id).filter(|b| b.ticket == *ticket) else {
+                return false;
+            };
+            let keep = seen.iter().any(|s| s.2 == *id);
+            if !keep {
+                b.picture.set_paintable(b.texture.as_ref());
+            }
+            keep
+        });
+        if now() < self.tiles.motion.get().until {
+            return;
+        }
+        let hardware = self.settings.borrow().hardware;
+        for (_, _, id) in seen {
+            let b = &bound[&id];
+            auto.entry(id).or_insert_with(|| {
+                let path = b.source.path.clone();
+                (b.ticket, viewer::autoplay(path, &b.picture, hardware))
+            });
+        }
+    }
     pub fn stop_hover(&self) {
         self.tiles.pointer.set(None);
         if let Some((id, player)) = self.tiles.hover.take() {
@@ -361,6 +430,7 @@ impl Explorer {
     fn begin_hover(&self, id: usize) {
         self.stop_hover();
         if !self.settings.borrow().hover
+            || self.tiles.auto.borrow().contains_key(&id)
             || !gtk::Settings::default().unwrap().is_gtk_enable_animations()
         {
             return;
@@ -424,6 +494,7 @@ impl Explorer {
         }
         self.fit_columns();
         let gallery = self.get::<gtk::ScrolledWindow>("gallery");
+        self.autoplay(&gallery);
         let motion = self.tiles.motion.get();
         let cfg = self.settings.borrow();
         let time = now();
@@ -540,6 +611,7 @@ impl Explorer {
                         .borrow()
                         .as_ref()
                         .is_some_and(|h| h.0 == id)
+                        && !self.tiles.auto.borrow().contains_key(&id)
                     {
                         b.picture.set_paintable(Some(&texture));
                     }

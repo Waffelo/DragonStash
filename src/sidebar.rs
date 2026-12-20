@@ -150,7 +150,7 @@ impl Explorer {
             let (s, query) = (self.clone(), q.query.clone());
             b.connect_clicked(move |_| {
                 s.go(Page::Library(View::All));
-                s.get::<gtk::SearchEntry>("search").set_text(&query);
+                s.search.set_query(&query);
             });
             self.removable(&b, q, true);
             top.append(&b);
@@ -260,11 +260,7 @@ impl Explorer {
         });
     }
     pub fn new_search(&self) {
-        let query = self
-            .get::<gtk::SearchEntry>("search")
-            .text()
-            .trim()
-            .to_owned();
+        let query = self.search.query();
         if query.is_empty() {
             return self.notice("Type a search first, then save it here");
         }

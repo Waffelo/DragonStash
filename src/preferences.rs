@@ -39,8 +39,7 @@ pub struct Settings {
     pub corners: u32,
     pub tile: i32,
     pub gap: i32,
-    pub gif_badges: bool,
-    pub durations: bool,
+    pub autoplay: bool,
     pub filenames: bool,
     pub tag_counts: bool,
     pub accent: u32,
@@ -91,8 +90,7 @@ impl Settings {
             corners: 0,
             tile: 172,
             gap: 4,
-            gif_badges: true,
-            durations: true,
+            autoplay: false,
             filenames: false,
             tag_counts: true,
             accent: 0,
@@ -280,10 +278,17 @@ impl Explorer {
             1 => adw::ColorScheme::ForceLight,
             _ => adw::ColorScheme::Default,
         });
+        // The footer slider follows changes made elsewhere.
+        let mut child = self.get::<gtk::Box>("size_box").first_child();
+        while let Some(w) = child {
+            if let Some(scale) = w.downcast_ref::<gtk::Scale>() {
+                scale.set_value(s.tile as f64);
+            }
+            child = w.next_sibling();
+        }
         self.restyle();
         if old.is_none_or(|o| {
             (o.tile, o.list, o.filenames, o.blur) != (s.tile, s.list, s.filenames, s.blur)
-                || (o.gif_badges, o.durations) != (s.gif_badges, s.durations)
         }) {
             self.retile();
         }
@@ -428,15 +433,9 @@ impl Explorer {
         );
         row(
             &g,
-            "Show GIF badges",
-            "",
-            &toggle(c.gif_badges, self.set(|c, v| c.gif_badges = v)),
-        );
-        row(
-            &g,
-            "Show video duration",
-            "",
-            &toggle(c.durations, self.set(|c, v| c.durations = v)),
+            "Autoplay GIFs and videos",
+            "Muted, up to 8 visible tiles at a time. Uses more power.",
+            &toggle(c.autoplay, self.set(|c, v| c.autoplay = v)),
         );
         row(
             &g,
@@ -576,12 +575,19 @@ impl Explorer {
         }
         row(&g, "Folder layout", "", &folders);
         row(&g, "Filename template", "", &names);
-        row(
+        let own = row(
             &g,
             "Custom template",
             "{id} {artist} {tags} {year} {month} {ext}",
             &custom,
         );
+        let (f, n) = (folders.clone(), names.clone());
+        let reveal = move || own.set_visible(f.selected() == 4 || n.selected() == 4);
+        reveal();
+        for d in [&folders, &names] {
+            let reveal = reveal.clone();
+            d.connect_selected_notify(move |_| reveal());
+        }
         row(
             &g,
             "Missing artist",
@@ -1033,17 +1039,22 @@ fn shortcuts() -> gtk::ScrolledWindow {
                 ("Select everything shown", "Ctrl A"),
                 ("Import files", "Ctrl I"),
                 ("Open a stash", "Ctrl O"),
-                ("Refresh", "F5"),
-                ("Library sidebar", "F9"),
-                ("Inspector", "F10"),
+                ("Refresh", "Ctrl R"),
+                ("Sync now", "Ctrl S"),
+                ("Add to or remove from Favorites", "Ctrl D"),
+                ("Thumbnail size", "Ctrl + −, Ctrl 0"),
+                ("Library sidebar", "Ctrl B"),
+                ("Inspector", "Alt Enter"),
                 ("Preferences", "Ctrl ,"),
+                ("Close", "Ctrl W"),
             ][..],
         ),
         (
             "Viewer",
             &[
                 ("Previous and next", "← →"),
-                ("Play or pause", "Space"),
+                ("Play or pause", "Click or Space"),
+                ("Skip 5 seconds", "Shift ← →"),
                 ("Fit", "0"),
                 ("Actual size", "1"),
                 ("Zoom", "+ −"),

@@ -4,7 +4,7 @@ Local image library for Linux. Explore local images and videos offline without c
 
 ## Launch
 
-Install Rust with Cargo, GTK 4.14+, Libadwaita 1.5+, development headers, pkg-config, a C compiler, libwebp, libsecret, GStreamer (core, app and playback plugins), FFmpeg with ffprobe and blueprint-compiler. Python 3 generates test images. Use Meson and Ninja for the installable build.
+Install Rust with Cargo, GTK 4.14+, Libadwaita 1.7+, development headers, pkg-config, a C compiler, libwebp, libsecret, GStreamer (core, app and playback plugins), FFmpeg with ffprobe and blueprint-compiler. Python 3 generates test images. Use Meson and Ninja for the installable build.
 
 ```sh
 cargo run --locked

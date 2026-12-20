@@ -4,7 +4,8 @@ use crate::{
     library::{Item, Kind},
     widgets::*,
 };
-use gtk::{gdk, glib, prelude::*};
+use adw::prelude::*;
+use gtk::{gdk, glib};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
@@ -91,33 +92,46 @@ pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
     }
 }
 
+struct Known {
+    count: usize,
+    group: String,
+}
 // Sorted by tag name for logarithmic prefix lookup on each search change.
 #[derive(Default)]
-pub struct Index(pub BTreeMap<String, usize>);
+pub struct Index(BTreeMap<String, Known>);
 
 impl Index {
     pub fn add(&mut self, items: &[Item]) {
         let mut seen = HashSet::new();
         for item in items {
             seen.clear();
-            for (_, name) in &item.tags {
+            for (group, name) in &item.tags {
                 if seen.insert(name) {
-                    *self.0.entry(name.clone()).or_default() += 1;
+                    self.adjust(group, name, 1);
                 }
             }
         }
     }
-    /// Follow a personal tag edit without recounting the library.
-    pub fn adjust(&mut self, name: &str, delta: isize) {
-        let n = self.0.entry(name.to_owned()).or_default();
-        *n = n.saturating_add_signed(delta);
-        if *n == 0 {
-            self.0.remove(name);
+    /// Follow a tag edit without recounting the library.
+    pub fn adjust(&mut self, group: &str, name: &str, delta: isize) {
+        if let Some(known) = self.0.get_mut(name) {
+            known.count = known.count.saturating_add_signed(delta);
+            if known.count == 0 {
+                self.0.remove(name);
+            }
+        } else if delta > 0 {
+            self.0.insert(
+                name.to_owned(),
+                Known {
+                    count: delta as usize,
+                    group: group.to_owned(),
+                },
+            );
         }
     }
 }
 
-fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, usize, bool)> {
+fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, &'a Known, bool)> {
     let token = query.rsplit(char::is_whitespace).next().unwrap_or_default();
     let Some(term) = parse(token) else {
         return vec![];
@@ -129,80 +143,215 @@ fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, usize, bo
         .0
         .range(term.value.clone()..)
         .take_while(|(name, _)| name.starts_with(&term.value))
-        .take(6)
-        .map(|(name, count)| (name, *count, term.exclude))
+        .take(8)
+        .map(|(name, known)| (name, known, term.exclude))
         .collect()
 }
 
-fn tag_query(query: &str, name: &str, exclude: bool, complete: bool) -> String {
-    let mut tokens: Vec<_> = query.split_whitespace().collect();
-    if complete {
-        tokens.pop();
-    }
-    tokens.retain(|token| {
-        !parse(token).is_some_and(|t| matches!(t.scope, Scope::Any | Scope::Tag) && t.value == name)
-    });
-    let tag = format!("{}tag:{name}", if exclude { "-" } else { "" });
-    tokens.push(&tag);
-    tokens.join(" ") + " "
+/// Canonical text of a finished term. A bare word naming a known tag becomes
+/// that exact tag. Other words keep matching file names.
+fn finish(counts: &Index, text: &str) -> Option<String> {
+    let t = parse(text)?;
+    let scope = match t.scope {
+        Scope::Any if !counts.0.contains_key(&t.value) => "",
+        Scope::Any | Scope::Tag => "tag:",
+        Scope::File => "file:",
+        Scope::Type => "type:",
+        Scope::Rating => "rating:",
+        Scope::Post => "id:",
+    };
+    let minus = if t.exclude { "-" } else { "" };
+    Some(format!("{minus}{scope}{}", t.value))
+}
+/// Adding a term again, or its opposite, replaces the earlier one.
+fn push(tokens: &mut Vec<String>, token: String) {
+    let same = |text: &str| text.trim_start_matches('-').to_owned();
+    tokens.retain(|t| same(t) != same(&token));
+    tokens.push(token);
 }
 
-fn choose(entry: &gtk::SearchEntry, name: &str, exclude: bool, complete: bool) {
-    entry.set_text(&tag_query(&entry.text(), name, exclude, complete));
-    entry.grab_focus();
-    entry.set_position(-1);
+/// Small rectangle with its category color along the left edge.
+fn chip_class(w: &impl IsA<gtk::Widget>, group: &str) {
+    w.add_css_class("tag-chip");
+    w.add_css_class(&format!("tag-{group}"));
+}
+fn chip_label(text: &str) -> gtk::Label {
+    let l = label(text, &[]);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_max_width_chars(28);
+    l
 }
 
-fn tag_button(
-    entry: &gtk::SearchEntry,
-    name: &str,
-    count: usize,
-    exclude: bool,
-    complete: bool,
-) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class("flat");
-    button.set_hexpand(true);
-    button.set_focus_on_click(false);
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let label = gtk::Label::new(Some(name));
-    label.set_xalign(0.);
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    label.set_hexpand(true);
-    row.append(&label);
-    let number = gtk::Label::new(Some(&count.to_string()));
-    number.add_css_class("dim-label");
-    row.append(&number);
-    button.set_child(Some(&row));
-    let action = if exclude { "Exclude" } else { "Include" };
-    button.set_tooltip_text(Some(&format!("{action} {name}")));
-    let entry = entry.downgrade();
-    let name = name.to_owned();
-    button.connect_clicked(move |_| {
-        if let Some(entry) = entry.upgrade() {
-            choose(&entry, &name, exclude, complete)
-        }
-    });
-    button
-}
-
-#[derive(Clone)]
-pub struct Search {
+pub struct Inner {
     entry: gtk::SearchEntry,
+    chips: gtk::Box,
+    scroll: gtk::ScrolledWindow,
     tags: gtk::Box,
-    counts: Rc<RefCell<Index>>,
+    counts: RefCell<Index>,
     popup: gtk::Popover,
     closed: Rc<RefCell<HashSet<&'static str>>>,
+    tokens: RefCell<Vec<String>>,
+    changed: RefCell<Option<Rc<dyn Fn()>>>,
+}
+/// Finished terms shown as chips, followed by the text still being typed.
+#[derive(Clone)]
+pub struct Search(Rc<Inner>);
+impl std::ops::Deref for Search {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
 }
 
 impl Search {
+    pub fn connect_changed(&self, f: impl Fn() + 'static) {
+        self.changed.replace(Some(Rc::new(f)));
+    }
+    pub fn query(&self) -> String {
+        let mut text = self.tokens.borrow().join(" ");
+        text.push(' ');
+        text.push_str(&self.entry.text());
+        text.trim().to_owned()
+    }
+    pub fn set_query(&self, text: &str) {
+        self.tokens.borrow_mut().clear();
+        self.entry.set_text(text);
+        self.enclose(true);
+    }
+    pub fn add(&self, token: &str) {
+        self.enclose(true);
+        let token = finish(&self.counts.borrow(), token);
+        if let Some(token) = token {
+            push(&mut self.tokens.borrow_mut(), token);
+        }
+        self.show();
+        self.entry.grab_focus();
+    }
+    /// Start a scoped term such as `file:` for the user to complete.
+    pub fn begin(&self, scope: &str) {
+        self.enclose(true);
+        self.entry.grab_focus();
+        self.entry.set_text(scope);
+        self.entry.set_position(-1);
+    }
+    /// Turn typed words into chips. Without `all` the last word is unfinished.
+    fn enclose(&self, all: bool) {
+        let text = self.entry.text().to_string();
+        let (done, rest) = if all {
+            (text.as_str(), "")
+        } else {
+            match text.rfind(char::is_whitespace) {
+                Some(i) => (&text[..i], text[i..].trim_start()),
+                None => return,
+            }
+        };
+        for word in done.split_whitespace() {
+            if let Some(token) = finish(&self.counts.borrow(), word) {
+                push(&mut self.tokens.borrow_mut(), token);
+            }
+        }
+        if rest != text {
+            self.entry.set_text(rest);
+            self.entry.set_position(-1);
+        }
+        self.popup.popdown();
+        self.show();
+    }
+    fn show(&self) {
+        clear(&self.chips);
+        let tokens = self.tokens.borrow().clone();
+        self.scroll.set_visible(!tokens.is_empty());
+        self.entry.set_placeholder_text(
+            tokens
+                .is_empty()
+                .then_some("Search tags, artists, or post IDs"),
+        );
+        for token in tokens {
+            let b = gtk::Button::new();
+            b.set_focus_on_click(false);
+            b.set_valign(gtk::Align::Center);
+            b.set_tooltip_text(Some(&format!("Remove {token}")));
+            let body = token.trim_start_matches('-');
+            let name = body.strip_prefix("tag:").unwrap_or(body);
+            let counts = self.counts.borrow();
+            let group = match counts.0.get(name) {
+                Some(known) if body.starts_with("tag:") => known.group.as_str(),
+                _ => "other",
+            };
+            chip_class(&b, group);
+            let r = hbox(5);
+            if token.starts_with('-') {
+                b.add_css_class("excluded");
+                r.append(&label("−", &[]));
+            }
+            r.append(&chip_label(name));
+            let x = icon("close");
+            x.set_pixel_size(10);
+            r.append(&x);
+            b.set_child(Some(&r));
+            drop(counts);
+            let s = self.clone();
+            b.connect_clicked(move |_| {
+                s.tokens.borrow_mut().retain(|t| *t != token);
+                s.show();
+                s.entry.grab_focus();
+            });
+            self.chips.append(&b);
+        }
+        // Keep the newest chip in view once it has a size.
+        let adj = self.scroll.hadjustment();
+        glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+        let f = self.changed.borrow().clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+    fn suggest(&self) {
+        self.popup.popdown();
+        let counts = self.counts.borrow();
+        let matches = suggestions(&counts, &self.entry.text());
+        if matches.is_empty() {
+            return;
+        }
+        let list = vbox(0);
+        list.add_css_class("menu-list");
+        list.set_width_request(self.entry.width().max(260));
+        for (name, known, exclude) in matches {
+            let b = gtk::Button::new();
+            b.add_css_class("flat");
+            b.set_focus_on_click(false);
+            let r = hbox(8);
+            let chip = hbox(0);
+            chip_class(&chip, &known.group);
+            if exclude {
+                chip.add_css_class("excluded");
+            }
+            chip.append(&chip_label(name));
+            r.append(&chip);
+            let n = label(&thousands(known.count), &["subtle"]);
+            n.set_hexpand(true);
+            n.set_xalign(1.);
+            r.append(&n);
+            b.set_child(Some(&r));
+            let token = format!("{}tag:{name}", if exclude { "-" } else { "" });
+            let s = self.clone();
+            b.connect_clicked(move |_| {
+                s.popup.popdown();
+                s.entry.set_text("");
+                s.add(&token);
+            });
+            list.append(&b);
+        }
+        self.popup.set_child(Some(&list));
+        self.popup.popup();
+    }
+
     pub fn set_index(&self, counts: Index) {
         self.popup.popdown();
         self.counts.replace(counts);
     }
-
     pub fn adjust(&self, name: &str, delta: isize) {
-        self.counts.borrow_mut().adjust(name, delta);
+        self.counts.borrow_mut().adjust("personal", name, delta);
     }
     pub fn inspect(&self, item: Option<&Item>, numbers: bool, remove: Rc<dyn Fn(&str)>) {
         clear(&self.tags);
@@ -241,7 +390,11 @@ impl Search {
             r.append(&label(&names.len().to_string(), &["subtle"]));
             head.set_child(Some(&r));
             self.tags.append(&head);
-            let list = vbox(0);
+            let list = adw::WrapBox::builder()
+                .child_spacing(5)
+                .line_spacing(5)
+                .css_classes(["tag-wrap"])
+                .build();
             let closed = self.closed.borrow().contains(group);
             head.set_active(!closed);
             list.set_visible(!closed);
@@ -255,115 +408,144 @@ impl Search {
                 }
             });
             for name in names {
-                let row = hbox(0);
-                row.add_css_class("tag-row");
-                let count = counts.0.get(name).copied().unwrap_or(1);
-                let b = tag_button(&self.entry, name, count, false, false);
-                b.add_css_class("tag");
-                let parts = b.child().unwrap();
-                parts
-                    .first_child()
-                    .unwrap()
-                    .add_css_class(&format!("tag-{group}"));
-                parts.last_child().unwrap().set_visible(numbers);
-                row.append(&b);
+                let chip = hbox(0);
+                chip_class(&chip, group);
+                let b = gtk::Button::new();
+                b.add_css_class("flat");
+                b.set_tooltip_text(Some(&format!("Search {name}")));
+                let r = hbox(6);
+                r.append(&chip_label(name));
+                let count = counts.0.get(name).map_or(1, |k| k.count);
+                let n = label(&thousands(count), &["subtle"]);
+                n.set_visible(numbers);
+                r.append(&n);
+                b.set_child(Some(&r));
+                let (s, token) = (self.clone(), format!("tag:{name}"));
+                b.connect_clicked(move |_| s.add(&token));
+                chip.append(&b);
                 let personal = group == "personal";
                 let x = icon_button(
                     if personal { "close" } else { "minus" },
                     &format!("{} {name}", if personal { "Remove" } else { "Exclude" }),
                 );
+                x.child()
+                    .and_downcast::<gtk::Image>()
+                    .unwrap()
+                    .set_pixel_size(10);
                 x.add_css_class("minus");
-                let (entry, name, remove) = (self.entry.downgrade(), name.clone(), remove.clone());
+                let (s, name, remove) = (self.clone(), name.clone(), remove.clone());
                 x.connect_clicked(move |_| {
                     if personal {
                         remove(&name);
-                    } else if let Some(entry) = entry.upgrade() {
-                        choose(&entry, &name, true, false);
+                    } else {
+                        s.add(&format!("-tag:{name}"));
                     }
                 });
-                row.append(&x);
-                list.append(&row);
+                chip.append(&x);
+                list.append(&chip);
             }
             self.tags.append(&list);
         }
     }
 }
 
-pub fn install(entry: &gtk::SearchEntry, tag_box: &gtk::Box) -> Search {
-    entry.set_placeholder_text(Some("Search tags, artists, or post IDs"));
-    entry.set_tooltip_text(Some("Combine tags and filenames with spaces. Use - to exclude, tag: for exact tags or file: for paths."));
-    let counts = Rc::new(RefCell::new(Index::default()));
+pub fn install(entry: &gtk::SearchEntry, field: &gtk::Box, tags: &gtk::Box) -> Search {
+    entry.set_tooltip_text(Some(
+        "Space or Enter finishes a term, Tab accepts the first suggestion. Use - to exclude.",
+    ));
+    // The built-in magnifier would sit between the chips and the text.
+    if let Some(image) = entry.first_child().and_downcast::<gtk::Image>() {
+        image.set_visible(false);
+    }
+    let chips = hbox(5);
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&chips)
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_width(true)
+        .max_content_width(300)
+        .visible(false)
+        .build();
+    field.prepend(&scroll);
+    let glass = icon("search");
+    glass.set_margin_start(9);
+    glass.set_margin_end(5);
+    field.prepend(&glass);
     let popup = gtk::Popover::builder()
         .autohide(false)
         .has_arrow(false)
         .position(gtk::PositionType::Bottom)
         .build();
-    let focus = gtk::EventControllerFocus::new();
-    let p = popup.clone();
-    focus.connect_leave(move |_| p.popdown());
-    entry.add_controller(focus.clone());
+    popup.set_parent(entry);
     let p = popup.clone();
     entry.connect_unrealize(move |_| {
         if p.parent().is_some() {
             p.unparent()
         }
     });
+    let search = Search(Rc::new(Inner {
+        entry: entry.clone(),
+        chips,
+        scroll,
+        tags: tags.clone(),
+        counts: Default::default(),
+        popup: popup.clone(),
+        closed: Default::default(),
+        tokens: Default::default(),
+        changed: Default::default(),
+    }));
+    let focus = gtk::EventControllerFocus::new();
     let p = popup.clone();
-    let index = counts.clone();
-    entry.connect_search_changed(move |entry| {
-        p.popdown();
-        if !focus.contains_focus() {
-            return;
+    focus.connect_leave(move |_| p.popdown());
+    entry.add_controller(focus.clone());
+    let s = search.clone();
+    entry.connect_changed(move |entry| {
+        if entry.text().contains(char::is_whitespace) {
+            // Leave the edit in progress before rewriting the text.
+            let s = s.clone();
+            glib::idle_add_local_once(move || s.enclose(false));
         }
-        let index = index.borrow();
-        let matches = suggestions(&index, &entry.text());
-        if matches.is_empty() {
-            return;
-        }
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        list.set_width_request(entry.width().max(180));
-        for (name, count, exclude) in matches {
-            let b = tag_button(entry, name, count, exclude, true);
-            let weak = p.downgrade();
-            b.connect_clicked(move |_| {
-                if let Some(p) = weak.upgrade() {
-                    p.popdown()
-                }
-            });
-            list.append(&b);
-        }
-        p.set_child(Some(&list));
-        if p.parent().is_none() {
-            p.set_parent(entry);
-        }
-        p.popup();
     });
-    let p = popup.clone();
+    let s = search.clone();
+    entry.connect_search_changed(move |_| {
+        if focus.contains_focus() {
+            s.suggest();
+        } else {
+            s.popup.popdown();
+        }
+    });
+    let s = search.clone();
+    entry.connect_activate(move |_| s.enclose(true));
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let s = search.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
-        if p.is_visible() {
-            if key == gdk::Key::Escape {
-                p.popdown();
-                return glib::Propagation::Stop;
+        if key == gdk::Key::BackSpace && s.entry.text().is_empty() {
+            let removed = s.tokens.borrow_mut().pop();
+            if removed.is_some() {
+                s.show();
             }
-            if key == gdk::Key::Down
-                && let Some(row) = p.child().and_then(|list| list.first_child())
-            {
-                row.grab_focus();
-                return glib::Propagation::Stop;
+            return glib::Propagation::Stop;
+        }
+        if s.popup.is_visible() {
+            let first = s.popup.child().and_then(|list| list.first_child());
+            match (key, first) {
+                (gdk::Key::Escape, _) => s.popup.popdown(),
+                (gdk::Key::Down, Some(row)) => {
+                    row.grab_focus();
+                }
+                (gdk::Key::Tab, Some(row)) => {
+                    row.downcast::<gtk::Button>().unwrap().emit_clicked();
+                }
+                _ => return glib::Propagation::Proceed,
             }
+            return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
     });
     entry.add_controller(keys);
-    Search {
-        entry: entry.clone(),
-        tags: tag_box.clone(),
-        counts,
-        popup,
-        closed: Default::default(),
-    }
+    search.show();
+    search
 }
 
 #[cfg(test)]
@@ -412,15 +594,19 @@ mod tests {
         let result = suggestions(&counts, "snow -D");
         assert_eq!(result.len(), 2);
         assert_eq!(
-            (result[0].0.as_str(), result[0].1, result[0].2),
+            (result[0].0.as_str(), result[0].1.count, result[0].2),
             ("dog", 2, true)
         );
         assert!(suggestions(&counts, "snow ").is_empty());
         assert!(suggestions(&counts, "file:d").is_empty());
-        assert_eq!(tag_query("snow -D", "dog", true, true), "snow -tag:dog ");
-        assert_eq!(
-            tag_query("file:dog -tag:dog", "dog", false, false),
-            "file:dog tag:dog "
-        );
+        let mut tokens = vec![];
+        for word in ["snow", "DOG", "-dog", "file:dog", "tag:"] {
+            if let Some(t) = finish(&counts, word) {
+                push(&mut tokens, t);
+            }
+        }
+        assert_eq!(tokens, ["snow", "-tag:dog", "file:dog"]);
+        counts.adjust("personal", "dragon", -1);
+        assert!(suggestions(&counts, "dragon").is_empty());
     }
 }
