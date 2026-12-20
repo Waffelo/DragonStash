@@ -605,6 +605,49 @@ impl Library {
         Ok(())
     }
 
+    /// Priority that puts a job before everything already waiting.
+    async fn front(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(max(priority),0)+1 FROM transfers")
+                .fetch_one(&self.db)
+                .await?,
+        )
+    }
+    /// Queue downloaded favorites whose file is gone, ahead of new ones.
+    /// Looks only at whether files exist, so it is cheap enough for every sync.
+    pub async fn restore_missing(&self, account: &str, stop: &AtomicBool) -> Result<usize> {
+        self.writable()?;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT t.id,t.filename FROM transfers t JOIN favorites f USING(account,post_id)
+             WHERE t.account=? AND t.status='done' AND f.active=1",
+        )
+        .bind(account)
+        .fetch_all(&self.db)
+        .await?;
+        let mut lost = vec![];
+        for (id, name) in rows {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            ensure!(valid_relative(Path::new(&name)), "Invalid stored path");
+            if !self.root.join(&name).try_exists()? {
+                lost.push(id);
+            }
+        }
+        // A share that vanished during the check looks like missing files.
+        self.writable()?;
+        let front = self.front().await?;
+        let mut tx = self.db.begin().await?;
+        for id in &lost {
+            sqlx::query("UPDATE transfers SET status='queued',hidden=0,priority=?,detail='Missing file queued for recovery' WHERE id=? AND status='done'")
+                .bind(front)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(lost.len())
+    }
     pub async fn repair(&self, p: &Provider, stop: &AtomicBool) -> Result<()> {
         self.writable()?;
         let completed: Vec<(i64, String, String)> = sqlx::query_as(
@@ -613,6 +656,7 @@ impl Library {
         .bind(&p.data.account)
         .fetch_all(&self.db)
         .await?;
+        let front = self.front().await?;
         for (id, name, digest) in completed {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -639,8 +683,9 @@ impl Library {
                 )
             };
             sqlx::query(
-                "UPDATE transfers SET status='queued',hidden=0,filename=?,detail=? WHERE id=?",
+                "UPDATE transfers SET status='queued',hidden=0,priority=?,filename=?,detail=? WHERE id=?",
             )
+            .bind(front)
             .bind(next)
             .bind(msg)
             .bind(id)
@@ -1226,6 +1271,50 @@ mod tests {
         assert!(!item.missing && item.path == Path::new("A_B/6.png"));
         db.repair(&p, &stop).await?;
         assert_eq!(db.queue("done", 9).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_files_download_before_new_favorites() -> Result<()> {
+        let (_source, mut p) = fixture()?;
+        let first = p.data.posts[0].clone();
+        let bytes = vec![7u8; 1000];
+        fs::write(p.root.join("two.png"), &bytes)?;
+        let mut second = Post { id: 7, ..first };
+        second.original = Asset {
+            name: "two.png".into(),
+            size: 1000,
+            checksum: hex_digest(&p.root.join("two.png"), false)?,
+        };
+        p.data.posts.push(second);
+        let dir = tempfile::tempdir()?;
+        let db = super::super::open(dir.path()).await?;
+        let (stop, o) = (AtomicBool::new(false), Options::default());
+        db.reconcile(&p, &o, &stop).await?;
+        // The older job waits while the newer one finishes and is then deleted.
+        let jobs = db.queue("", 9).await?;
+        db.hold(jobs[0].id).await?;
+        db.transfer(&p, &o, &stop, |_| {}).await?;
+        assert_eq!(db.restore_missing("test", &stop).await?, 0);
+        db.retry(Some(jobs[0].id)).await?;
+        let lost = dir.path().join("7 - A_B.png");
+        fs::remove_file(&lost)?;
+        assert_eq!(db.restore_missing("test", &stop).await?, 1);
+        let order = std::cell::RefCell::new(vec![]);
+        db.transfer(&p, &o, &stop, |x| {
+            let mut order = order.borrow_mut();
+            if order.last() != Some(&x.id) {
+                order.push(x.id);
+            }
+        })
+        .await?;
+        assert_eq!(*order.borrow(), [jobs[1].id, jobs[0].id]);
+        assert_eq!(fs::read(lost)?, bytes);
+        // Posts that are no longer favorites stay gone.
+        p.data.posts.pop();
+        db.reconcile(&p, &o, &stop).await?;
+        fs::remove_file(dir.path().join("7 - A_B.png"))?;
+        assert_eq!(db.restore_missing("test", &stop).await?, 0);
         Ok(())
     }
 

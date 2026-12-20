@@ -127,6 +127,7 @@ async fn run(
             if scan {
                 db.reconcile(&p, &o, stop).await?;
                 db.synced(&a.name, now(), full).await?;
+                db.restore_missing(&a.name, stop).await?;
                 // A scan can refresh tags even if nothing is downloaded.
                 changed = true;
                 send(Event::Changed);
