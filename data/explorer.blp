@@ -24,7 +24,11 @@ Adw.ApplicationWindow window {
             halign: center;
             styles ["search-box"]
             width-request: 440;
-            SearchEntry search { width-request: 110; hexpand: true; }
+            SearchEntry search {
+              width-request: 110;
+              hexpand: true;
+              accessibility { label: "Search"; }
+            }
             Button filter_help { styles ["flat"] }
           };
         }
@@ -98,6 +102,9 @@ Adw.ApplicationWindow window {
                           min-columns: 1;
                           max-columns: 4;
                           enable-rubberband: true;
+                          // Arrow keys move between files, Tab leaves the grid.
+                          tab-behavior: item;
+                          accessibility { label: "Media files"; }
                         }
                       }
                     }

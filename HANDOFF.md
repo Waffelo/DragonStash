@@ -13,7 +13,7 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 
 1. **Flatpak.** `flatpak-builder` is not installed, so the manifest has never been built. Without `ffmpeg` and `ffprobe` in the sandbox, previews fall back to GStreamer and the system image loaders. The GStreamer part is tested, WebP and AVIF through the system loaders are not.
 2. **Live e621.** The user confirmed a real sync works. Profile pictures and the favorite total use two newer requests (`users/<name>.json`, `posts/<id>.json?mode=thumbnail`) that are only tested against mocks.
-3. **Manual pass with the user.** File dialogs, keyring prompt, restore, moves, drag resizing, screen reader labels. The window test does not cover these.
+3. **Manual pass with the user.** File dialogs, keyring prompt, restore, moves, drag resizing, and a real screen reader. The window test checks on each page it opens that controls have a spoken name and can be reached with Tab. Dialogs and popovers are not checked.
 4. **Slow disks** are unmeasured. `media_costs` in `smoke.rs` measures large images and long videos, see the plan's Progress entry.
 
 ## Known gaps

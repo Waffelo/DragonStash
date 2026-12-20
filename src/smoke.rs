@@ -4,6 +4,7 @@ use std::{path::Path, process::Command, time::Instant};
 
 /// Save the window when DRAGONSTASH_SCREENSHOTS names a folder.
 pub fn shot(s: &Explorer, name: &str) {
+    audit(s, name);
     let Some(dir) = std::env::var_os("DRAGONSTASH_SCREENSHOTS") else {
         return;
     };
@@ -19,6 +20,99 @@ pub fn shot(s: &Explorer, name: &str) {
         .render_texture(picture.to_node().unwrap(), None)
         .save_to_png(Path::new(&dir).join(format!("{name}.png")))
         .unwrap();
+}
+/// Controls on screen, without the parts they are built from.
+fn controls(w: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+    if !w.is_mapped() {
+        return;
+    }
+    let one = w.is::<gtk::Button>()
+        || w.is::<gtk::MenuButton>()
+        || w.is::<gtk::Editable>()
+        || w.is::<gtk::TextView>()
+        || w.is::<gtk::Switch>()
+        || w.is::<gtk::CheckButton>()
+        || w.is::<gtk::DropDown>()
+        || w.is::<gtk::Scale>()
+        || w.is::<gtk::GridView>()
+        || w.is::<gtk::ListView>();
+    // The desktop's own window buttons follow its rules, not ours.
+    if w.is::<gtk::WindowControls>() {
+        return;
+    }
+    if one {
+        return found.push(w.clone());
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        controls(&c, found);
+        child = c.next_sibling();
+    }
+}
+fn text_inside(w: &gtk::Widget) -> Option<String> {
+    if let Some(l) = w.downcast_ref::<gtk::Label>() {
+        return Some(l.text().to_string()).filter(|t| !t.trim().is_empty());
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if let Some(t) = text_inside(&c) {
+            return Some(t);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+thread_local! {
+    /// Findings from every page, reported together at the end.
+    static PROBLEMS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+}
+/// Every control needs a spoken name and must be reachable with Tab.
+fn audit(s: &Explorer, page: &str) {
+    // GTK leaves controls without a position out of the Tab order.
+    pump(100, || false);
+    let note = |text: String| {
+        println!("AUDIT {page}: {text}");
+        PROBLEMS.with_borrow_mut(|p| p.push(format!("{page}: {text}")));
+    };
+    let window = s.get::<adw::ApplicationWindow>("window");
+    let before = gtk::prelude::GtkWindowExt::focus(&window);
+    let mut found = vec![];
+    controls(window.upcast_ref(), &mut found);
+    let mut reached: Vec<gtk::Widget> = vec![];
+    gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+    for _ in 0..600 {
+        if !window.child_focus(gtk::DirectionType::TabForward) {
+            break;
+        }
+        let Some(f) = gtk::prelude::GtkWindowExt::focus(&window) else {
+            break;
+        };
+        if reached.contains(&f) {
+            break;
+        }
+        reached.push(f);
+    }
+    for w in found {
+        let about = format!(
+            "{} {:?} {:?} tip={:?}",
+            w.type_(),
+            w.css_classes(),
+            text_inside(&w),
+            w.tooltip_text()
+        );
+        let button = w.is::<gtk::Button>() || w.is::<gtk::CheckButton>();
+        let named = gtk::test_accessible_has_property(&w, gtk::AccessibleProperty::Label)
+            || gtk::test_accessible_has_relation(&w, gtk::AccessibleRelation::LabelledBy)
+            || button && text_inside(&w).is_some();
+        if !named {
+            note(format!("unnamed {about}"));
+        }
+        if w.is_sensitive() && !reached.iter().any(|f| *f == w || f.is_ancestor(&w)) {
+            note(format!("no tab {about}"));
+        }
+    }
+    println!("AUDIT {page}: {} tab stops", reached.len());
+    gtk::prelude::GtkWindowExt::set_focus(&window, before.as_ref());
 }
 fn pump(ms: u128, busy: impl Fn() -> bool) {
     let ctx = glib::MainContext::default();
@@ -237,6 +331,7 @@ fn explorer_smoke() {
     fixtures(&provider, &["--provider", "--count", "3"]);
     syncing::smoke(&s, provider, &wait);
     window.close();
+    PROBLEMS.with_borrow(|p| assert!(p.is_empty(), "{}", p.join("\n")));
 }
 
 /// Timings on a generated index. Run alone, in a release build:
