@@ -485,4 +485,23 @@ mod tests {
         assert_eq!(db.list().await?[0].path, Path::new("art/b.png"));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn stash_folder_can_move_to_another_place() -> Result<()> {
+        let (dir, db, id) = stash().await?;
+        db.note(id, "travels").await?;
+        db.star(&[id], true).await?;
+        db.db.close().await;
+        let other = tempfile::tempdir()?;
+        let moved = other.path().join("New home");
+        let copied = std::process::Command::new("cp")
+            .arg("-r")
+            .args([dir.path(), moved.as_path()])
+            .status()?;
+        assert!(copied.success());
+        drop(dir);
+        let row = &open(&moved).await?.list().await?[0];
+        assert!(!row.missing && row.starred && row.note == "travels");
+        Ok(())
+    }
 }

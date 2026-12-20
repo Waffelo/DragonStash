@@ -286,16 +286,26 @@ fn large_library() {
     pump(800, || false);
     let mut queries = vec![];
     for text in ["tag:tag_0042", "tag:tag_0042 -tag:tag_0100", "m/0000", ""] {
-        let at = Instant::now();
+        // Median of seven, alternating with the full list like real typing.
         let entry = s.get::<gtk::SearchEntry>("search");
-        entry.set_text(text);
-        s.filter();
+        let mut times = vec![];
+        for _ in 0..7 {
+            entry.set_text("");
+            s.filter();
+            pump(250, || false);
+            entry.set_text(text);
+            let at = Instant::now();
+            s.filter();
+            times.push(at.elapsed().as_millis());
+            pump(250, || false);
+        }
+        times.sort_unstable();
         queries.push(format!(
-            "{text:?} {} ms, {} files",
-            at.elapsed().as_millis(),
+            "{text:?} median {} ms, worst {} ms, {} files",
+            times[3],
+            times[6],
             s.filtered.n_items()
         ));
-        pump(300, || false);
     }
     let at = Instant::now();
     s.configure(|c| c.sort = 2);

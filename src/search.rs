@@ -51,6 +51,7 @@ fn parse(token: &str) -> Option<Term> {
     })
 }
 
+/// Stored tags are lowercase on every import path, as are parsed terms.
 pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
     let terms: Vec<_> = query.split_whitespace().filter_map(parse).collect();
     let use_path = terms
@@ -59,11 +60,7 @@ pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
     move |item| {
         let path = use_path.then(|| item.path.to_string_lossy().to_lowercase());
         terms.iter().all(|term| {
-            let tag = || {
-                item.tags
-                    .iter()
-                    .any(|(_, name)| name.eq_ignore_ascii_case(&term.value))
-            };
+            let tag = || item.tags.iter().any(|(_, name)| *name == term.value);
             let file = || path.as_ref().is_some_and(|p| p.contains(&term.value));
             let post = || {
                 item.post
