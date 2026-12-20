@@ -208,9 +208,10 @@ impl Search {
         clear(&self.tags);
         let Some(item) = item else { return };
         let counts = self.counts.borrow();
-        const ORDER: [&str; 9] = [
+        const ORDER: [&str; 10] = [
             "personal",
             "artist",
+            "contributor",
             "character",
             "copyright",
             "species",

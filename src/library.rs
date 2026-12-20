@@ -338,6 +338,7 @@ fn sidecar(source: &Path) -> Option<String> {
         if !matches!(
             category.as_str(),
             "artist"
+                | "contributor"
                 | "general"
                 | "species"
                 | "character"

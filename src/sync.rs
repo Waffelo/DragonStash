@@ -146,6 +146,18 @@ pub struct Progress {
     pub speed: f64,
 }
 
+fn supported(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "mp4" | "webm" | "avif"
+            )
+        })
+}
+
 fn safe(text: &str) -> String {
     let mut name = String::new();
     for c in text.chars() {
@@ -215,13 +227,7 @@ impl Post {
             .and_then(|e| e.to_str())
             .context("Missing extension")?
             .to_ascii_lowercase();
-        ensure!(
-            matches!(
-                ext.as_str(),
-                "jpg" | "jpeg" | "png" | "webp" | "gif" | "mp4" | "webm" | "avif"
-            ),
-            "Unsupported media extension"
-        );
+        ensure!(supported(&asset.name), "Unsupported media extension");
         let artist = safe(
             &self
                 .tags

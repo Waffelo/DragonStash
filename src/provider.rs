@@ -12,30 +12,39 @@ pub struct ClientSession {
     api: String,
 }
 
-#[derive(Deserialize)]
-struct Page {
-    posts: Vec<Record>,
-}
+/// One entry of the bare list returned with `mode=extended`, the only mode
+/// that groups tags by category.
 #[derive(Deserialize)]
 struct Record {
     id: i64,
     rating: String,
     tags: BTreeMap<String, Vec<String>>,
-    file: RemoteFile,
-    #[serde(default)]
-    score: Option<Score>,
+    files: Files,
+    stats: Stats,
     #[serde(default)]
     created_at: Option<String>,
 }
 #[derive(Deserialize)]
-struct Score {
-    total: i64,
+struct Files {
+    meta: Meta,
+    original: Original,
 }
 #[derive(Deserialize)]
-struct RemoteFile {
+struct Meta {
     md5: Option<String>,
     size: Option<u64>,
+}
+#[derive(Deserialize)]
+struct Original {
     url: Option<String>,
+}
+#[derive(Deserialize)]
+struct Stats {
+    score: Score,
+}
+#[derive(Deserialize)]
+struct Score {
+    total: i64,
 }
 
 fn delay(value: Option<&header::HeaderValue>) -> Option<Duration> {
@@ -178,6 +187,7 @@ impl ClientSession {
                             .get(&self.api)
                             .basic_auth(&self.user, Some(key))
                             .query(&[("page", page), ("limit", 100)])
+                            .query(&[("mode", "extended")])
                     },
                     stop,
                 )
@@ -194,7 +204,8 @@ impl ClientSession {
                 );
                 data.extend_from_slice(&bytes);
             }
-            let records = serde_json::from_slice::<Page>(&data)?.posts;
+            let records = serde_json::from_slice::<Vec<Record>>(&data)
+                .context("e621 sent a reply this version does not understand")?;
             if records.is_empty() {
                 return Ok(posts);
             }
@@ -204,12 +215,14 @@ impl ClientSession {
                     r.id > 0 && seen.insert(r.id),
                     "Favorites changed during pagination. Retry the full scan."
                 );
-                let file = r.file;
-                // Deleted posts stay in the favorites list without a file.
-                let unavailable = file.url.is_none() || file.md5.is_none() || file.size.is_none();
-                let url = file.url.unwrap_or_default();
-                let digest = file.md5.unwrap_or_default();
-                let size = file.size.unwrap_or_default();
+                let Files { meta, original } = r.files;
+                let url = original.url.unwrap_or_default();
+                let digest = meta.md5.unwrap_or_default();
+                let size = meta.size.unwrap_or_default();
+                // Deleted posts have no file. Flash and other formats the app
+                // cannot open are recorded without stopping the scan.
+                let unavailable =
+                    url.is_empty() || digest.is_empty() || size == 0 || !supported(&url);
                 if !unavailable {
                     check_url(&url)?;
                     ensure!(
@@ -228,7 +241,7 @@ impl ClientSession {
                         checksum: digest,
                     },
                     sample: None,
-                    score: r.score.map(|s| s.total),
+                    score: Some(r.stats.score.total),
                     created: r.created_at,
                     unavailable,
                 });
@@ -366,7 +379,10 @@ mod tests {
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with("GET /favorites.json?page="));
+                assert!(
+                    line.starts_with("GET /favorites.json?page=")
+                        && line.contains("&mode=extended ")
+                );
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
@@ -385,9 +401,9 @@ mod tests {
             ("429 Too Many Requests", ""),
             (
                 "200 OK",
-                r#"{"posts":[{"id":1,"rating":"s","tags":{},"file":{"url":"https://static1.e621.net/data/a.png","size":1000,"md5":"00000000000000000000000000000000"}}]}"#,
+                r#"[{"id":1,"created_at":"2026-04-18T10:00:00.000-04:00","files":{"meta":{"md5":"00000000000000000000000000000000","ext":"png","size":1000,"duration":null,"has_sample":false},"original":{"width":9,"height":9,"url":"https://static1.e621.net/data/a.png"}},"stats":{"score":{"up":3,"down":-1,"total":2},"fav_count":1},"rating":"s","tags":{"artist":["a"],"contributor":["b"]}}]"#,
             ),
-            ("200 OK", r#"{"posts":[]}"#),
+            ("200 OK", r#"[]"#),
         ])?;
         assert_eq!(c.favorites("fixture", None, &stop).await?.len(), 1);
         let c = server(vec![("401 Unauthorized", "")])?;
@@ -407,13 +423,21 @@ mod tests {
         let c = server(vec![
             (
                 "200 OK",
-                r#"{"posts":[{"id":9,"rating":"e","tags":{},"score":{"up":3,"down":-1,"total":2},"created_at":"2026-04-18T10:00:00.000-04:00","file":{"url":null,"size":10,"md5":"00000000000000000000000000000000"}}]}"#,
+                r#"[{"id":9,"created_at":"2026-04-18T10:00:00.000-04:00","files":{"meta":{"md5":"00000000000000000000000000000000","ext":"png","size":10,"duration":null,"has_sample":false},"original":{"width":9,"height":9,"url":null}},"stats":{"score":{"up":3,"down":-1,"total":2},"fav_count":1},"rating":"e","tags":{}}]"#,
             ),
             (
                 "200 OK",
-                r#"{"posts":[{"id":4,"rating":"s","tags":{},"file":{"url":"https://static1.e621.net/data/a.png","size":1000,"md5":"00000000000000000000000000000000"}}]}"#,
+                r#"[{"id":4,"created_at":"2026-04-18T10:00:00.000-04:00","files":{"meta":{"md5":"00000000000000000000000000000000","ext":"png","size":1000,"duration":null,"has_sample":false},"original":{"width":9,"height":9,"url":"https://static1.e621.net/data/a.png"}},"stats":{"score":{"up":3,"down":-1,"total":2},"fav_count":1},"rating":"s","tags":{}}]"#,
             ),
         ])?;
+        let flash = server(vec![
+            (
+                "200 OK",
+                r#"[{"id":5,"created_at":"2026-04-18T10:00:00.000-04:00","files":{"meta":{"md5":"00000000000000000000000000000000","ext":"png","size":10,"duration":null,"has_sample":false},"original":{"width":9,"height":9,"url":"https://static1.e621.net/data/a.swf"}},"stats":{"score":{"up":3,"down":-1,"total":0},"fav_count":1},"rating":"s","tags":{}}]"#,
+            ),
+            ("200 OK", "[]"),
+        ])?;
+        assert!(flash.favorites("fixture", None, &stop).await?[0].unavailable);
         let posts = c
             .favorites("fixture", Some(&HashSet::from([4])), &stop)
             .await?;

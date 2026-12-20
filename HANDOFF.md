@@ -12,7 +12,7 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 ## Next, in order
 
 1. **Flatpak.** `flatpak-builder` is not installed, so the manifest has never been built. Without `ffmpeg` and `ffprobe` in the sandbox, previews fall back to GStreamer and the system image loaders. The GStreamer part is tested, WebP and AVIF through the system loaders are not.
-2. **Live e621.** Only mocks so far. Recheck the API rules, then ask the user before the first real request. Keyring save and load is also untested because tests run on a private D-Bus.
+2. **Live e621.** The user's first sync reached the API and failed because e621 now returns its new post format by default (e621ng PR 2759). `provider.rs` reads that format with `mode=extended`. Not confirmed live yet. Recheck the API rules, then ask the user before the first real request. Keyring save and load is also untested because tests run on a private D-Bus.
 3. **Manual pass with the user.** File dialogs, keyring prompt, restore, moves, drag resizing, screen reader labels. The window test does not cover these.
 4. Benchmarks used small PNGs only. Large images, long videos and slow disks are unmeasured.
 
