@@ -1,6 +1,9 @@
 /* Colors named ds_* are generated from Preferences. */
 window {background:@ds_bg; color:@ds_text;}
 headerbar.toolbar {background:@ds_head; min-height:43px; padding:0 8px; border-bottom:1px solid @ds_line; box-shadow:none;}
+headerbar.toolbar > windowhandle > box {min-height:43px; padding:0;}
+headerbar.toolbar .search-box {margin:0; min-height:30px;}
+headerbar.toolbar .search-box searchentry {padding-top:0; padding-bottom:0;}
 button, entry, dropdown > button, spinbutton {border-radius:3px;}
 button:focus-visible, dropdown > button:focus-visible, switch:focus-visible, entry:focus-within {outline:2px solid @ds_accent; outline-offset:-2px;}
 .brand-name {font-weight:bold;}
@@ -23,6 +26,7 @@ button:focus-visible, dropdown > button:focus-visible, switch:focus-visible, ent
 .nav-title {color:@ds_dim; font-weight:600; font-size:0.92em;}
 .nav-head {padding:0 8px 0 13px; min-height:28px; margin-top:10px;}
 .nav-head button {min-height:20px; min-width:20px; padding:2px;}
+.nav-head button.nav-disclosure {padding-left:0; color:@ds_dim;}
 .nav-row {min-height:@ds_rowpx; padding:0 13px 0 10px; border-radius:0; border-left:3px solid transparent; font-weight:normal; background:none;}
 .nav-row:hover {background:alpha(@ds_text,0.06);}
 .nav-row:checked {background:alpha(@ds_accent,0.2); color:@ds_accent; border-left-color:@ds_accent;}
@@ -54,9 +58,8 @@ gridview.rows .check {margin:2px;}
 .file-row {padding:4px 8px;}
 .duration {background:alpha(black,0.82); color:white; padding:2px 7px; margin:5px; border-radius:3px; font-size:0.85em; font-weight:bold;}
 @keyframes ds-appear {from {opacity:0;} to {opacity:1;}}
-@keyframes ds-pulse {from {background-color:@ds_tile;} 50% {background-color:@ds_raised;} to {background-color:@ds_tile;}}
-.fade-in {animation:ds-appear 220ms ease-out;}
-.loading, .waiting {animation:ds-pulse 1400ms ease-in-out infinite;}
+.fade-in {animation:ds-appear 100ms ease-out;}
+.loading, .waiting {background:@ds_tile;}
 .mascot {color:alpha(@ds_dim,0.45);}
 .pool-list {padding:0 12px 12px;}
 .tank {color:@ds_accent;}

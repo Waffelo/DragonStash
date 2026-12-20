@@ -101,6 +101,7 @@ struct Browser {
     count: gtk::Label,
     save_pool: gtk::Button,
     grid: gtk::GridView,
+    tile_height: gtk::Adjustment,
     stack: gtk::Stack,
     store: gio::ListStore,
     scroll: gtk::ScrolledWindow,
@@ -115,6 +116,7 @@ struct Browser {
     end: Cell<bool>,
     hidden: Cell<usize>,
     serial: Cell<u64>,
+    requested_post: Cell<Option<i64>>,
     open: RefCell<Option<Detail>>,
 }
 struct Detail {
@@ -258,9 +260,19 @@ impl Explorer {
         });
     }
     fn fit_online(&self, b: &Browser) {
+        if b.grid.has_css_class("rows") {
+            return;
+        }
         let c = self.settings.borrow();
-        let n = ((b.scroll.width() - 14) / (c.tile + c.gap)).clamp(1, 40) as u32;
-        if b.scroll.width() > 0 && b.grid.max_columns() != n {
+        let width = b.scroll.width() - 14;
+        if width <= 0 {
+            return;
+        }
+        let n = (width / (c.tile + c.gap)).clamp(1, 40) as u32;
+        // GridView divides leftover width among columns. Match that width
+        // vertically without replacing the factory or restarting loads.
+        b.tile_height.set_value((width / n as i32 - c.gap) as f64);
+        if b.grid.max_columns() != n {
             b.grid.set_max_columns(n);
         }
     }
@@ -372,15 +384,33 @@ impl Explorer {
         root.append(&head);
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let tile_height =
+            gtk::Adjustment::new(self.settings.borrow().tile as f64, 1., 2048., 1., 1., 0.);
         let grid = gtk::GridView::builder()
             .model(&gtk::NoSelection::new(Some(store.clone())))
-            .factory(&self.online_factory())
+            .factory(&self.online_factory(Some(&tile_height)))
             .min_columns(1)
             .max_columns(8)
             .single_click_activate(true)
             .tab_behavior(gtk::ListTabBehavior::Item)
             .build();
         grid.update_property(&[gtk::accessible::Property::Label("Posts on e621")]);
+        let tiles = gtk::ToggleButton::new();
+        let rows = gtk::ToggleButton::new();
+        rows.set_group(Some(&tiles));
+        tiles.set_active(true);
+        for (control, name, tip) in [(&tiles, "grid", "Post grid"), (&rows, "list", "Post list")] {
+            control.set_valign(gtk::Align::Center);
+            set_icon(control, name, tip);
+            head.append(control);
+            control.set_visible(feed != Feed::Pools);
+            if feed == Feed::Pools {
+                save_pool
+                    .bind_property("visible", control, "visible")
+                    .sync_create()
+                    .build();
+            }
+        }
         let s = self.clone();
         grid.connect_activate(move |_, at| s.open_post_at(at));
         let scroll = gtk::ScrolledWindow::builder()
@@ -432,6 +462,7 @@ impl Explorer {
             count,
             save_pool: save_pool.clone(),
             grid: grid.clone(),
+            tile_height,
             stack,
             store,
             scroll: scroll.clone(),
@@ -446,7 +477,22 @@ impl Explorer {
             end: Default::default(),
             hidden: Default::default(),
             serial: Default::default(),
+            requested_post: Default::default(),
             open: Default::default(),
+        });
+        let (s, weak) = (self.clone(), Rc::downgrade(&b));
+        rows.connect_toggled(move |button| {
+            let Some(b) = weak.upgrade() else { return };
+            let list = button.is_active();
+            if list {
+                b.grid.add_css_class("rows");
+                b.grid.set_max_columns(1);
+            } else {
+                b.grid.remove_css_class("rows");
+                s.fit_online(&b);
+            }
+            b.grid
+                .set_factory(Some(&s.online_factory((!list).then_some(&b.tile_height))));
         });
         let again = {
             let (s, weak) = (self.clone(), Rc::downgrade(&b));
@@ -473,6 +519,12 @@ impl Explorer {
             }
             if let Some(b) = weak.upgrade() {
                 s.online_more(&b, true);
+            }
+        });
+        let (s, weak) = (self.clone(), Rc::downgrade(&b));
+        scroll.hadjustment().connect_changed(move |_| {
+            if let Some(b) = weak.upgrade() {
+                s.fit_online(&b);
             }
         });
         let adj = scroll.vadjustment();
@@ -502,6 +554,7 @@ impl Explorer {
     /// Load the first or the next page.
     fn online_more(&self, b: &Rc<Browser>, fresh: bool) {
         if fresh {
+            b.requested_post.take();
             self.close_post();
             b.serial.set(b.serial.get() + 1);
             b.page.set(0);
@@ -567,6 +620,14 @@ impl Explorer {
                 Ok((rows, pools)) => {
                     b.page.set(page);
                     s.add_online(&b, rows, pools);
+                    if let Some(id) = b.requested_post.take()
+                        && s.page.get() == Page::Online(Feed::Browse)
+                        && s.browser().is_some_and(|current| Rc::ptr_eq(&current, &b))
+                        && let Some(at) = (0..b.store.n_items())
+                            .find(|&at| row_at(&b.store, at).is_some_and(|l| l.post.id() == id))
+                    {
+                        s.open_post_at(at);
+                    }
                 }
                 Err(e) => {
                     // Stop here until the user asks again.
@@ -625,7 +686,11 @@ impl Explorer {
             ));
             b.set_status("");
         } else {
-            b.count.set_label(&format!("{} posts", thousands(n)));
+            b.count.set_label(&format!(
+                "{} post{}",
+                thousands(n),
+                if n == 1 { "" } else { "s" }
+            ));
             b.set_status(hidden.trim_start_matches([' ', '·']));
         }
         self.show_status();
@@ -647,12 +712,24 @@ impl Explorer {
         }
     }
 
-    fn online_factory(&self) -> gtk::SignalListItemFactory {
-        let tile = self.settings.borrow().tile;
+    fn online_factory(&self, height: Option<&gtk::Adjustment>) -> gtk::SignalListItemFactory {
+        let list = height.is_none();
+        let height = height.cloned();
+        let tile = if list {
+            56
+        } else {
+            self.settings.borrow().tile
+        };
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(move |_, obj| {
             let frame = gtk::Overlay::new();
             frame.set_size_request(tile, tile);
+            if let Some(height) = &height {
+                height
+                    .bind_property("value", &frame, "height-request")
+                    .sync_create()
+                    .build();
+            }
             frame.set_overflow(gtk::Overflow::Hidden);
             let picture = gtk::Picture::new();
             picture.set_content_fit(gtk::ContentFit::Cover);
@@ -665,19 +742,66 @@ impl Explorer {
             state.set_halign(gtk::Align::Start);
             state.set_valign(gtk::Align::Start);
             frame.add_overlay(&state);
-            obj.downcast_ref::<gtk::ListItem>()
-                .unwrap()
-                .set_child(Some(&frame));
+            let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            if list {
+                let row = hbox(12);
+                row.add_css_class("file-row");
+                row.append(&frame);
+                let info = vbox(3);
+                info.set_valign(gtk::Align::Center);
+                info.set_hexpand(true);
+                for classes in [&["heading"][..], &["subtle"][..]] {
+                    let line = label("", classes);
+                    line.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    info.append(&line);
+                }
+                row.append(&info);
+                frame.remove_overlay(&state);
+                state.remove_css_class("duration");
+                state.add_css_class("subtle");
+                state.set_valign(gtk::Align::Center);
+                row.append(&state);
+                li.set_child(Some(&row));
+            } else {
+                li.set_child(Some(&frame));
+            }
         });
         let s = self.clone();
         factory.connect_bind(move |_, obj| {
             let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let o = li.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
             let l = o.borrow::<Listing>();
-            let frame = li.child().unwrap();
+            let child = li.child().unwrap();
+            let frame = if list {
+                child.first_child().unwrap()
+            } else {
+                child.clone()
+            };
             let picture: gtk::Picture = frame.first_child().and_downcast().unwrap();
             let badge: gtk::Label = picture.next_sibling().and_downcast().unwrap();
-            let state: gtk::Label = badge.next_sibling().and_downcast().unwrap();
+            let state: gtk::Label = if list {
+                let info = frame.next_sibling().unwrap();
+                let title: gtk::Label = info.first_child().and_downcast().unwrap();
+                let facts: gtk::Label = info.last_child().and_downcast().unwrap();
+                let artist = l
+                    .post
+                    .tags()
+                    .get("artist")
+                    .map(|a| a.join(", "))
+                    .unwrap_or_default();
+                title.set_label(&format!("#{}   {artist}", l.post.id()));
+                facts.set_label(&format!(
+                    "{} × {}   ·   {}   ·   Score {:+}   ·   {} favorites",
+                    l.size.0,
+                    l.size.1,
+                    bytes(l.post.bytes()),
+                    l.up + l.down,
+                    l.favorites
+                ));
+                child.last_child().and_downcast().unwrap()
+            } else {
+                badge.next_sibling().and_downcast().unwrap()
+            };
             let text = moving(&l);
             badge.set_visible(text.is_some());
             badge.set_label(text.unwrap_or_default());
@@ -685,14 +809,14 @@ impl Explorer {
             state.set_visible(!text.is_empty());
             state.set_label(text);
             li.set_accessible_label(&format!("Post {}", l.post.id()));
-            let preview = stages(&l).into_iter().take(1).collect();
-            s.online_picture(preview, l.post.rating(), &picture, false, vec![]);
+            s.online_picture(stages(&l), l.post.rating(), &picture, false, vec![]);
         });
         let s = self.clone();
         factory.connect_unbind(move |_, obj| {
             let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
             if let Some(p) = li
                 .child()
+                .and_then(|f| if list { f.first_child() } else { Some(f) })
                 .and_then(|f| f.first_child())
                 .and_downcast::<gtk::Picture>()
             {
@@ -765,6 +889,11 @@ impl Explorer {
             }
             let mut empty = from == 0;
             for (url, keep) in stages.into_iter().skip(from) {
+                // Reuse a sharper cached image. Fetch a sample for a tile only
+                // when the preview failed; originals are for the open post.
+                if !front && (!empty || !keep) {
+                    break;
+                }
                 // A failed stage leaves the one before it on screen.
                 let Some(t) = s.fetch_picture(&url, front, keep).await else {
                     continue;
@@ -782,6 +911,9 @@ impl Explorer {
             }
             if let Some(f) = picture.parent() {
                 f.remove_css_class("loading");
+            }
+            if empty && !front {
+                picture.set_paintable(Some(&paintable("image")));
             }
             // Stepping on cancels this together with the rest.
             for (url, keep) in ahead {
@@ -1101,6 +1233,7 @@ impl Explorer {
             .flat_map(|l| stages(&l).into_iter().filter(|s| s.1).take(2))
             .collect();
         self.online_picture(stages(&l), l.post.rating(), &picture, true, ahead);
+        let autoplay = kind == library::Kind::Gif && !picture.has_css_class("blurred");
         b.open.replace(Some(Detail {
             at,
             id: l.post.id(),
@@ -1115,6 +1248,9 @@ impl Explorer {
         b.stack.set_visible_child_name("detail");
         self.chrome();
         self.show_status();
+        if autoplay {
+            self.play_post();
+        }
     }
 
     /// Neighbors of the open post, like the filmstrip of the local viewer.
@@ -1134,8 +1270,7 @@ impl Explorer {
                 badge.set_valign(gtk::Align::End);
                 frame.add_overlay(&badge);
             }
-            let preview = stages(&l).into_iter().take(1).collect();
-            self.online_picture(preview, l.post.rating(), &picture, false, vec![]);
+            self.online_picture(stages(&l), l.post.rating(), &picture, false, vec![]);
             let one = gtk::Button::builder()
                 .child(&frame)
                 .tooltip_text(format!("Post {}", l.post.id()))
@@ -1268,10 +1403,17 @@ impl Explorer {
             s.save_posts(vec![row.clone()], None);
         });
         buttons.append(&save);
-        let web = button("View post");
-        let s = self.clone();
-        web.connect_clicked(move |_| s.view_online(id));
-        buttons.append(&web);
+        let comments = button("Comments");
+        let target = side.next_sibling().map(|w| w.downgrade());
+        comments.connect_clicked(move |_| {
+            if let Some(talk) = target.as_ref().and_then(|t| t.upgrade())
+                && let Some(head) = talk.first_child().and_downcast::<gtk::ToggleButton>()
+            {
+                head.set_active(true);
+                head.grab_focus();
+            }
+        });
+        buttons.append(&comments);
         top.append(&buttons);
 
         for group in search::GROUPS {
@@ -1337,6 +1479,16 @@ impl Explorer {
                 }
             },
         );
+    }
+    pub fn view_stashed_post(&self, id: i64) {
+        if self.remote_account().is_none() {
+            self.go(Page::Online(Feed::Browse));
+            return;
+        }
+        self.search_online(&format!("id:{id}"));
+        if let Some(b) = self.browser() {
+            b.requested_post.set(Some(id));
+        }
     }
     fn search_online(&self, tag: &str) {
         self.close_post();
@@ -1519,11 +1671,12 @@ impl Explorer {
             };
             play.set_sensitive(true);
             let mut open = b.open.borrow_mut();
-            let Some(d) = open.as_mut().filter(|d| d.id == id) else {
+            let Some(d) = open.as_mut().filter(|d| d.id == id && d.play == play) else {
                 return;
             };
             match file {
                 Ok(file) => {
+                    s.stop_picture(&d.picture);
                     let c = s.settings.borrow();
                     let volume = if c.muted { 0 } else { c.volume };
                     let a = s.clone();
@@ -1560,8 +1713,28 @@ impl Explorer {
             gdk::Key::c | gdk::Key::d if control => return Some(false),
             _ if typing || control || !open => return None,
             gdk::Key::Escape => self.close_post(),
-            gdk::Key::Left => self.step_post(-1),
-            gdk::Key::Right => self.step_post(1),
+            gdk::Key::Left | gdk::Key::a | gdk::Key::A => self.step_post(-1),
+            gdk::Key::Right | gdk::Key::d | gdk::Key::D => self.step_post(1),
+            gdk::Key::w | gdk::Key::W | gdk::Key::s | gdk::Key::S => {
+                let delta = if matches!(key, gdk::Key::w | gdk::Key::W) {
+                    5
+                } else {
+                    -5
+                };
+                let volume = {
+                    let c = self.settings.borrow();
+                    let current = if c.muted { 0u32 } else { c.volume };
+                    current.saturating_add_signed(delta).min(100)
+                };
+                if let Some(player) = b.open.borrow().as_ref().and_then(|d| d.player.as_ref()) {
+                    player.set_volume(volume);
+                }
+                self.configure(|c| {
+                    c.volume = volume;
+                    c.muted = false;
+                });
+                self.notice(&format!("Volume {volume}%"));
+            }
             gdk::Key::space => self.play_post(),
             _ => return None,
         }

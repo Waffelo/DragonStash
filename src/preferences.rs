@@ -144,7 +144,7 @@ impl Settings {
         let colors = if dark {
             [
                 ("bg", "#171717"),
-                ("head", "#242424"),
+                ("head", "#292929"),
                 ("panel", "#1d1d1d"),
                 ("card", "#222222"),
                 ("raised", "#2b2b2b"),
@@ -308,7 +308,13 @@ impl Explorer {
             }
             child = w.next_sibling();
         }
-        self.restyle();
+        // Volume keys and sidebar actions must not invalidate every widget.
+        if old.is_none_or(|o| {
+            (o.theme, o.accent, o.comfortable, o.gap, o.corners)
+                != (s.theme, s.accent, s.comfortable, s.gap, s.corners)
+        }) {
+            self.restyle();
+        }
         if old.is_none_or(|o| {
             (o.tile, o.list, o.filenames, o.blur) != (s.tile, s.list, s.filenames, s.blur)
         }) {

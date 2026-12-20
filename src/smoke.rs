@@ -199,6 +199,13 @@ fn explorer_smoke() {
     s.selection.select_item(2, true);
     wait();
     shot(&s, "explorer");
+    s.exercise_context_click(1);
+    s.selection.select_item(2, true);
+    let nav = s.get::<gtk::Box>("nav");
+    let collapse = find_button(nav.upcast_ref(), "Collapse Library").unwrap();
+    collapse.emit_clicked();
+    assert!(find_button(nav.upcast_ref(), "Expand Library").is_some());
+    collapse.emit_clicked();
     // Virtualized, sharp and bounded.
     assert!(s.tiles.bound.borrow().len() < 300);
     let sharp = |s: &Explorer| {
@@ -258,7 +265,13 @@ fn explorer_smoke() {
     wait();
     shot(&s, "viewer");
     let none = gdk::ModifierType::empty();
-    for key in [gdk::Key::Right, gdk::Key::plus, gdk::Key::_0] {
+    for key in [
+        gdk::Key::Right,
+        gdk::Key::a,
+        gdk::Key::d,
+        gdk::Key::plus,
+        gdk::Key::_0,
+    ] {
         assert!(s.key(key, none));
     }
     wait();
@@ -322,12 +335,17 @@ fn explorer_smoke() {
     let film = (0..2)
         .find(|&i| s.at(i).unwrap().path.extension().unwrap() == "webm")
         .unwrap();
+    s.open_viewer(1 - film);
+    pump(550, || false);
+    assert!(s.viewer.borrow().as_ref().unwrap().clock().is_some());
+    assert!(s.key(gdk::Key::space, none));
+    s.close_viewer();
     s.open_viewer(film);
     wait();
     assert!(s.tiles.auto.borrow().is_empty());
     let v = s.viewer.borrow().clone().unwrap();
     assert!(v.clock().is_none());
-    v.toggle();
+    assert!(s.key(gdk::Key::space, none));
     pump(700, || false);
     let (at, length) = v.clock().unwrap();
     assert!(at > 0. && (0.9..1.3).contains(&length), "{at} of {length}");
@@ -449,6 +467,14 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
     until("GET /data/preview/2.jpg");
     assert_eq!(s.online_rows(), 2);
     shot(s, "browse");
+    let root = s.get::<gtk::Box>("online_page");
+    find_button(root.upcast_ref(), "Post list")
+        .unwrap()
+        .emit_clicked();
+    shot(s, "browse-list");
+    find_button(root.upcast_ref(), "Post grid")
+        .unwrap()
+        .emit_clicked();
     s.open_post_at(0);
     until("GET /comments.json");
     // Small first, then sharper, each only once.
@@ -482,6 +508,9 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
         let log = log.lock().unwrap();
         assert_eq!(log.iter().filter(|l| *l == url).count(), 1, "{url}");
     }
+    s.view_stashed_post(1);
+    pump(1000, || !s.online_chrome().is_some_and(|(open, _, _)| open));
+    assert_eq!(s.online_chrome().unwrap().2, "#1");
     s.find_pool(7);
     until("GET /posts.json?tags=id%3A2%2C1");
     shot(s, "browse-pool");

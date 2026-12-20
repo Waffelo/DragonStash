@@ -767,6 +767,38 @@ impl Explorer {
 
 #[cfg(test)]
 impl Explorer {
+    pub fn exercise_context_click(&self, at: u32) {
+        let id = self.at(at).unwrap().id;
+        let overlay = self
+            .tiles
+            .bound
+            .borrow()
+            .values()
+            .find(|b| {
+                b.ticket.id == id
+                    && b.picture.is_mapped()
+                    && b.picture.parent().is_some_and(|p| p.is::<gtk::Overlay>())
+            })
+            .unwrap()
+            .picture
+            .parent()
+            .unwrap();
+        let gesture = overlay
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(|c| c.ok()?.downcast::<gtk::GestureClick>().ok())
+            .find(|g| g.button() == 3)
+            .unwrap();
+        gesture.emit_by_name::<()>("pressed", &[&1i32, &8f64, &8f64]);
+        assert_eq!(self.current(), Some(at));
+        overlay
+            .last_child()
+            .and_downcast::<gtk::Popover>()
+            .unwrap()
+            .popdown();
+    }
+
+    #[cfg(test)]
     pub fn exercise_hover(&self) {
         let candidates: Vec<_> = self
             .tiles
