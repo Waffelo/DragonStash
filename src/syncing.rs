@@ -60,6 +60,10 @@ impl Explorer {
             self.sync.running.set(false);
             return self.notice("Wait until the library has loaded");
         }
+        if !matches!(task, Task::Due { .. }) {
+            // An older message would cover the progress text.
+            self.notice.take();
+        }
         let stop = Arc::new(AtomicBool::new(false));
         self.sync.stop.replace(stop.clone());
         self.sync.stage.replace("Starting…".into());
@@ -1177,6 +1181,7 @@ pub fn smoke(s: &Explorer, provider: PathBuf, wait: &dyn Fn()) {
         account: None,
         full: false,
     });
+    assert!(s.notice.borrow().is_none());
     settle();
     assert_eq!(s.groups.borrow().history[0].status, "complete");
     assert_eq!(s.groups.borrow().waiting, 0);
@@ -1199,6 +1204,8 @@ pub fn smoke(s: &Explorer, provider: PathBuf, wait: &dyn Fn()) {
         files: 345,
         speed: 3e6,
     });
+    let shown = s.sync.stage.borrow().clone();
+    assert!(shown.starts_with("Downloading file 12 of 345"), "{shown}");
     crate::shot(s, "sync");
     s.sync.running.set(false);
     s.sync.progress.take();

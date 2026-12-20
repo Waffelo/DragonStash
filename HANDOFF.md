@@ -5,14 +5,14 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 ## State
 
 - M1 to M5 done. M6 features are in, release checks are not.
-- All commands in `AGENTS.md` pass: fmt, clippy, 48 unit tests, window test at 1x and 2x scale, plus `meson compile -C build`.
+- All commands in `AGENTS.md` pass: fmt, clippy, 50 unit tests, window test at 1x and 2x scale, plus `meson compile -C build`.
 - `.claude/worktrees/m5-m6` belongs to an older session with no code changes. This branch replaces it.
 - `design/reference/Compact/` and two PNGs beside it are the user's untracked files. Left uncommitted on purpose.
 
 ## Next, in order
 
 1. **Flatpak.** `flatpak-builder` is not installed, so the manifest has never been built. Without `ffmpeg` and `ffprobe` in the sandbox, previews fall back to GStreamer and the system image loaders. The GStreamer part is tested, WebP and AVIF through the system loaders are not.
-2. **Live e621.** The user's first sync reached the API and failed because e621 now returns its new post format by default (e621ng PR 2759). `provider.rs` reads that format with `mode=extended`. Not confirmed live yet. Recheck the API rules, then ask the user before the first real request. Keyring save and load is also untested because tests run on a private D-Bus.
+2. **Live e621.** The user confirmed a real sync works. Profile pictures and the favorite total use two newer requests (`users/<name>.json`, `posts/<id>.json?mode=thumbnail`) that are only tested against mocks.
 3. **Manual pass with the user.** File dialogs, keyring prompt, restore, moves, drag resizing, screen reader labels. The window test does not cover these.
 4. Benchmarks used small PNGs only. Large images, long videos and slow disks are unmeasured.
 
