@@ -131,3 +131,9 @@ Keep entries under 10 lines. Older entries live in docs/progress-archive.md.
 - Viewer: volume above the speaker icon, copy image or file, file metadata window, placeholder for missing files. GIFs have no timeline and are marked GIF. Grid: missing tiles fill from the bottom while downloading, new pictures fade in, the view glides to new files.
 - Added e621 pages for posts, favorites and pools (migration 0007). Compared with the Compact frames at 1200 × 820.
 - 58 unit tests and the window test at 1x and 2x scale pass. All e621 requests ran against a local stand-in only.
+
+### 2026-12-20 — Tags inside files on demand, staged pictures, report for Astra
+
+- Tags are written into the image files at once when the option is turned on, and for chosen files from the menu or metadata window. Posts on e621 sharpen from preview to original, with a 256 MiB disk cache.
+- 58 unit tests and the window test at 1x and 2x scale pass. The window test writes tags into a file and reads them back from disk.
+- `design/ASTRA.md` and `design/current/` describe what needs design.

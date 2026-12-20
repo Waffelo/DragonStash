@@ -9,6 +9,10 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 - `.claude/worktrees/m5-m6` belongs to an older session with no code changes. This branch replaces it.
 - `design/reference/Compact/` and two PNGs beside it are the user's untracked files. Left uncommitted on purpose.
 
+## Design
+
+The user designs mascot and branding with Astra. `design/ASTRA.md` is the report for that, with screenshots in `design/current/`. Do not invent visuals.
+
 ## Next, in order
 
 1. **Flatpak.** Builds with `flatpak run org.flatpak.Builder --user --force-clean --disable-rofiles-fuse build-flatpak flatpak/io.github.dragonstash.DragonStash.json`. The window test passed inside the installed package. Test only installed builds, since GNOME's image loader fails without an app ID. Installed apps always keep their cache in `~/.var/app`. Still open: AVIF, the keyring and file dialogs in the sandbox, offline crate sources and a homepage for Flathub.
@@ -23,7 +27,7 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 - **Mascot**: `widgets::mascot` draws every placeholder.
 - **Live rows** (`live.rs`): new files join the grid during a sync. If the user is scrolled down or in the viewer they are held back behind a button. Reloads edit rows in place, so the view never jumps.
 - **Missing files**: every sync calls `restore_missing`, which queues lost files ahead of new favorites.
-- **Tags in files** (`embed.rs`, off by default): a pass after each sync writes XMP into downloaded PNG, JPEG, WebP and GIF files. `media.sha256` and `transfers.local_hash` follow the new bytes, `transfers.digest` stays the provider's checksum. Personal tags are not written. `exiv2` reads PNG, JPEG and WebP back. GIF was only checked for unchanged frames.
+- **Tags in files** (`embed.rs`): written as XMP inside PNG, JPEG, WebP and GIF files. Turning the option on starts `Task::Embed(None)` for every download, and each later sync continues. `Task::Embed(Some(ids))` from the file menu or metadata window also covers imported files. `media.sha256` and `transfers.local_hash` follow the new bytes, `transfers.digest` stays the provider's checksum. Personal tags are left out. Videos are not supported.
 
 ## Known gaps
 
