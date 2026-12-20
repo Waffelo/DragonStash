@@ -59,6 +59,23 @@ struct Profile {
 struct Thumbnail {
     #[serde(default)]
     preview_url: Option<String>,
+    #[serde(default)]
+    file_url: Option<String>,
+    #[serde(default)]
+    file_ext: String,
+    #[serde(default)]
+    size: usize,
+}
+const AVATAR_LIMIT: usize = 16 << 20;
+impl Thumbnail {
+    /// Previews are still images, so a GIF needs its original file.
+    fn picture(self) -> Option<String> {
+        if self.file_ext == "gif" && self.size <= AVATAR_LIMIT && self.file_url.is_some() {
+            self.file_url
+        } else {
+            self.preview_url
+        }
+    }
 }
 
 async fn read(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -237,7 +254,7 @@ impl ClientSession {
         let t: Thumbnail = self
             .json(&["posts", &page], &[("mode", "thumbnail")], key, stop)
             .await?;
-        Ok(t.preview_url)
+        Ok(t.picture())
     }
     /// Keep one small picture per account, fetched again only when it changes.
     async fn save_avatar(
@@ -247,7 +264,7 @@ impl ClientSession {
         key: &str,
         stop: &AtomicBool,
     ) -> Result<()> {
-        let name = post.map(|id| format!("{prefix}-{id}"));
+        let name = post.map(|id| format!("{prefix}-{id}-v2"));
         if let Some(name) = &name
             && !dir.join(name).exists()
             && let Some(url) = self.avatar_url(post.unwrap_or(0), key, stop).await?
@@ -255,7 +272,7 @@ impl ClientSession {
             let url = check_url(&url)?;
             let data = read(
                 self.get(|| self.client.get(url.clone()), stop).await?,
-                4 << 20,
+                AVATAR_LIMIT,
             )
             .await?;
             fs::create_dir_all(dir)?;
@@ -649,20 +666,33 @@ mod tests {
             ),
             (
                 "200 OK",
-                r#"{"id":7,"preview_url":"https://elsewhere.example/data/a.jpg"}"#,
+                r#"{"id":7,"file_ext":"gif","size":900,"file_url":"https://elsewhere.example/data/a.gif","preview_url":"https://static1.e621.net/data/a.jpg"}"#,
             ),
         ])?;
         let p = c.profile("fixture", &stop).await?;
         assert_eq!((p.avatar_id, p.favorite_count), (Some(7), Some(250)));
         let dir = tempfile::tempdir()?;
-        fs::write(dir.path().join("me-5"), b"old")?;
+        fs::write(dir.path().join("me-5-v2"), b"old")?;
         let save = |id| c.save_avatar((dir.path(), "me"), id, "fixture", &stop);
         // A foreign address is refused and the old picture stays.
         assert!(save(Some(7)).await.is_err());
-        assert!(dir.path().join("me-5").exists());
+        assert!(dir.path().join("me-5-v2").exists());
         save(Some(5)).await?;
         save(None).await?;
-        assert!(!dir.path().join("me-5").exists());
+        assert!(!dir.path().join("me-5-v2").exists());
+        let picture = |ext: &str, size| {
+            let (file_url, preview_url) = (Some("file".into()), Some("still".into()));
+            Thumbnail {
+                preview_url,
+                file_url,
+                file_ext: ext.into(),
+                size,
+            }
+            .picture()
+        };
+        assert_eq!(picture("gif", 900).as_deref(), Some("file"));
+        assert_eq!(picture("gif", AVATAR_LIMIT + 1).as_deref(), Some("still"));
+        assert_eq!(picture("png", 900).as_deref(), Some("still"));
         Ok(())
     }
 }

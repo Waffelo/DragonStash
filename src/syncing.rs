@@ -851,10 +851,17 @@ impl Explorer {
                 picture.add_css_class("blurred");
             }
             h.append(&frame);
+            let hardware = self.settings.borrow().hardware;
             glib::spawn_future_local(async move {
-                let preview = gio::spawn_blocking(move || media::decode(&path, 128)).await;
+                let file = path.clone();
+                let preview = gio::spawn_blocking(move || media::decode(&file, 128)).await;
                 if let Ok(Ok(p)) = preview {
                     picture.set_paintable(Some(&viewer::texture(&p)));
+                    if p.badge.is_some()
+                        && gtk::Settings::default().unwrap().is_gtk_enable_animations()
+                    {
+                        animate(&picture, path, hardware);
+                    }
                 }
             });
         } else {
@@ -1016,7 +1023,7 @@ impl Explorer {
     }
 
     /// Add an account, or replace the key of an existing one.
-    fn edit_account(&self, existing: Option<String>) {
+    pub fn edit_account(&self, existing: Option<String>) {
         if self.root.borrow().is_none() {
             return self.notice("Open a stash first");
         }
@@ -1127,6 +1134,18 @@ impl Explorer {
     }
 }
 
+/// Loop an animated picture for as long as it is on screen.
+fn animate(picture: &gtk::Picture, path: PathBuf, hardware: bool) {
+    let player = Rc::new(RefCell::new(None));
+    if picture.is_mapped() {
+        player.replace(Some(viewer::autoplay(path.clone(), picture, hardware)));
+    }
+    let p = player.clone();
+    picture.connect_map(move |w| {
+        p.replace(Some(viewer::autoplay(path.clone(), w, hardware)));
+    });
+    picture.connect_unmap(move |_| drop(player.take()));
+}
 fn blank(name: String, remote: bool, source: String) -> Account {
     Account {
         name,
