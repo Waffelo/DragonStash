@@ -4,15 +4,17 @@ Local image library for Linux. Explore local images and videos offline without c
 
 ## Launch
 
-Install Rust with Cargo, GTK 4.12+, Libadwaita 1.5+, development headers, pkg-config, a C compiler, libwebp, GStreamer (core, app and playback plugins), FFmpeg with ffprobe and blueprint-compiler. Python 3 generates test images. Use Meson and Ninja for the installable build.
+Install Rust with Cargo, GTK 4.14+, Libadwaita 1.5+, development headers, pkg-config, a C compiler, libwebp, libsecret, GStreamer (core, app and playback plugins), FFmpeg with ffprobe and blueprint-compiler. Python 3 generates test images. Use Meson and Ninja for the installable build.
 
 ```sh
 cargo run --locked
 ```
 
-Choose **Open stash** to select or create a folder, then **Import** to select images. Files already inside the stash stay in place. External files are copied to its root. Identical content is skipped. A name collision stops the batch and leaves earlier imports intact. Refresh checks missing files. Use a filename substring, `tag:sky -tag:rain` or `file:Summit`. Include categorized tags in an adjacent `name.json` or `name.png.json` before importing. A minimal example is `{"tags":{"artist":["example"],"general":["sky"]}}`. Reimport to refresh tags.
+Choose a folder for your stash, then **Import files** from the main menu. Files already inside the stash stay in place. External files are copied to its root and identical content is skipped. Categorized tags in an adjacent `name.json` or `name.png.json` are imported too, for example `{"tags":{"artist":["example"],"general":["sky"]}}`.
 
-Double-click a thumbnail or press Enter to view it. Use arrows to navigate, Space for playback, F11 for fullscreen, 1 for actual size, 0 to fit, +/− to zoom, drag to pan and Escape to return. Preferences controls memory and disk limits, background generation and muted hover previews.
+Search with `sky -rain`, `tag:sky`, `file:Summit`, `id:4821930`, `type:gif` or `rating:s`. Select several files with Ctrl or Shift to favorite, tag or collect them together. Right-click a file, collection or saved search for more actions. Favorites, personal tags, notes and collections are local and are never changed by a sync.
+
+Double-click or press Enter to open the viewer. **Preferences → Shortcuts** lists every key. **Preferences → Storage & files** has filename rules, reorganizing with a preview, backup and restore.
 
 For a disposable demo, run these commands from the repository root.
 
@@ -35,23 +37,21 @@ meson compile -C build
 meson test -C build --print-errorlogs
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked explorer_smoke -- --ignored
+tools/headless.sh cargo test --locked explorer_smoke -- --ignored
 ```
 
-The last test opens a real GTK window and needs a desktop. Set DRAGONSTASH_SCREENSHOT to a PNG destination to capture the test window. The Flatpak manifest is for development and fetches crates during compilation. Packaging is unverified.
+The last test drives the real window in an invisible KWin session. Set DRAGONSTASH_SCREENSHOTS to a folder to save each screen. The Flatpak manifest is for development and fetches crates during compilation. Packaging is unverified.
 
 Open [The night shift](tools/office.html) in a narrow browser window alongside Codex for an animated snapshot of the initial team.
 
 ## Sync and downloads
 
-Open a stash and choose **Sync & downloads**. For a local test, create a separate source folder.
+Open **Sync & accounts** and choose **Add account**. To try it without an account, pick **Use an offline folder instead** and select a generated provider folder.
 
 ```sh
-demo=$(mktemp -d)
-python3 tools/fixtures.py "$demo/provider" --provider
-cargo run --locked -- "$demo/stash"
+python3 tools/fixtures.py "$(mktemp -d)/provider" --provider
 ```
 
-Choose the provider folder containing favorites.json, preview the paths, scan favorites and use **Run / retry**. Scanning saves jobs before advancing a page checkpoint. Repair queues missing files or uses a separate destination for changed files. Unfavoriting leaves originals on disk. A stopped transfer restarts from zero on retry.
+**Sync now** checks favorites and downloads new files. Quick syncs stop at known favorites. A full sync runs at least weekly and is the only one that marks posts as unfavorited. Local files are always kept. Schedules run while DragonStash is open. Interrupted downloads stay queued and restart from zero.
 
-The optional e621 mode is experimental and has only been tested against mock responses. The username and API key are entered for the current dialog. Closing clears the key. Account requests use GET and media requests omit credentials. Use only for content you are allowed to archive, follow the [provider rules](https://e621.net/wiki_pages/2425), and use data exports for bulk research. Remote transfers use original files with checksums. Sample selection is available for offline sources with sample metadata. The development Flatpak has no network permission. The loopback HTTP test requires permission to bind a local socket.
+The e621 mode is experimental and has only been tested against mock responses. API keys are stored in the system keyring. Account requests are read-only and media requests carry no credentials. Archive only what you are allowed to, follow the [provider rules](https://e621.net/wiki_pages/2425), and use data exports for bulk research.

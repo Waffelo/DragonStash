@@ -201,3 +201,157 @@ fn explorer_smoke() {
     syncing::smoke(&s, provider, &wait);
     window.close();
 }
+
+/// Timings on a generated index. Run alone, in a release build:
+/// DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_library -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark, requires a graphical desktop"]
+fn large_library() {
+    let count: i64 = std::env::var("DRAGONSTASH_BENCH")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(10_000);
+    adw::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (root, input) = (dir.path().join("stash"), dir.path().join("input"));
+    fixtures(&input, &["--count", "300"]);
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    for i in 0..count {
+        let source = input.join(format!("Summit {:04}.png", i % 300));
+        std::fs::hard_link(source, root.join(format!("m/{i:06}.png"))).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use sqlx::{ConnectOptions, Connection};
+        drop(library::open(&root).await.unwrap());
+        let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(root.join(".dragonstash/stash.sqlite"))
+            .connect()
+            .await
+            .unwrap();
+        // Twelve deterministic tags per file out of two thousand.
+        for sql in [
+            "WITH n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?1)
+             INSERT INTO media(id,path,sha256,added) SELECT i+1,printf('m/%06d.png',i),randomblob(32),1 FROM n",
+            "WITH n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<2000 AND ?1>0)
+             INSERT INTO tags(id,category,name) SELECT i+1,'general',printf('tag_%04d',i) FROM n",
+            "WITH k(j) AS (SELECT 0 UNION ALL SELECT j+1 FROM k WHERE j<11 AND ?1>0)
+             INSERT OR IGNORE INTO media_tags SELECT id,(id*(j*37+1)+j*j*101)%2000+1 FROM media,k",
+        ] {
+            sqlx::query(sql).bind(count).execute(&mut db).await.unwrap();
+        }
+        db.close().await.unwrap();
+    });
+    let memory = || {
+        let text = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = text.lines().find(|l| l.starts_with("VmRSS")).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            / 1024
+    };
+    let cpu = || {
+        let text = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let rest: Vec<_> = text
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        rest[11].parse::<u64>().unwrap() + rest[12].parse::<u64>().unwrap()
+    };
+    let start = Instant::now();
+    let s = show(None);
+    s.load(root, vec![]);
+    let ctx = glib::MainContext::default();
+    let sharp = || {
+        let gallery = s.get::<gtk::ScrolledWindow>("gallery");
+        s.tiles.bound.borrow().values().any(|b| {
+            b.quality > 0
+                && b.picture
+                    .compute_bounds(&gallery)
+                    .is_some_and(|r| r.height() > 1.)
+        })
+    };
+    let mut first = None;
+    while s.working.get() {
+        ctx.iteration(true);
+        if first.is_none() && sharp() {
+            first = Some(start.elapsed());
+        }
+    }
+    let loaded = start.elapsed();
+    pump(800, || false);
+    let mut queries = vec![];
+    for text in ["tag:tag_0042", "tag:tag_0042 -tag:tag_0100", "m/0000", ""] {
+        let at = Instant::now();
+        let entry = s.get::<gtk::SearchEntry>("search");
+        entry.set_text(text);
+        s.filter();
+        queries.push(format!(
+            "{text:?} {} ms, {} files",
+            at.elapsed().as_millis(),
+            s.filtered.n_items()
+        ));
+        pump(300, || false);
+    }
+    let at = Instant::now();
+    s.configure(|c| c.sort = 2);
+    let sorted = at.elapsed();
+    s.configure(|c| c.sort = 0);
+    pump(300, || false);
+    // Frame intervals while jumping through the whole library.
+    let adj = s.get::<gtk::ScrolledWindow>("gallery").vadjustment();
+    let frames = Rc::new(RefCell::new(vec![]));
+    let (log, last) = (frames.clone(), Cell::new(0));
+    let steps = Cell::new(0);
+    let running = Rc::new(Cell::new(true));
+    let on = running.clone();
+    s.get::<gtk::GridView>("grid")
+        .add_tick_callback(move |_, clock| {
+            let now = clock.frame_time();
+            if last.get() > 0 {
+                log.borrow_mut().push((now - last.get()) as f64 / 1000.);
+            }
+            last.set(now);
+            steps.set(steps.get() + 1);
+            // Out for two seconds, then straight back.
+            let way = if steps.get() < 120 { 140. } else { -140. };
+            adj.set_value(adj.value() + way);
+            if steps.get() < 240 {
+                return glib::ControlFlow::Continue;
+            }
+            on.set(false);
+            glib::ControlFlow::Break
+        });
+    while running.get() {
+        ctx.iteration(true);
+    }
+    let mut times = frames.borrow().clone();
+    times.sort_by(f64::total_cmp);
+    let at = |p: f64| times[((times.len() - 1) as f64 * p) as usize];
+    pump(1500, || false);
+    // Sleep in the main loop rather than in this test's polling helper.
+    let before = cpu();
+    glib::timeout_add_local_once(Duration::from_secs(4), || {});
+    let idle = Instant::now();
+    while idle.elapsed().as_secs() < 4 {
+        ctx.iteration(true);
+    }
+    let used = (cpu() - before) as f64 / 4.;
+    println!(
+        "files {count}\nfirst preview {:?}\nloaded {loaded:?}\nqueries {queries:#?}\nsort {sorted:?}",
+        first.unwrap_or_default()
+    );
+    println!(
+        "frames {} p50 {:.1} ms p95 {:.1} ms max {:.1} ms",
+        times.len(),
+        at(0.5),
+        at(0.95),
+        at(1.)
+    );
+    println!("idle cpu {used:.1}%\nmemory {} MiB", memory());
+    s.get::<adw::ApplicationWindow>("window").close();
+}

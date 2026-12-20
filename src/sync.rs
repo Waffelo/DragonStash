@@ -1207,4 +1207,36 @@ mod tests {
         assert!(db.list().await?[0].post.is_some());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn unmounted_stash_keeps_favorites_and_queue() -> Result<()> {
+        use super::super::{connect, locations};
+        let (_source, mut p) = fixture()?;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("share");
+        let local = "1 0 1:1 / / rw - ext4 dev rw";
+        let network = format!("{local}\n2 1 1:2 / {} rw - nfs4 dev rw", root.display());
+        let db = connect(locations(root.clone(), &base, &network)?).await?;
+        for sql in [
+            "INSERT INTO sync_runs(account,status) VALUES('test','complete')",
+            "INSERT INTO favorites(account,post_id,record,last_seen) VALUES('test',99,'{}',1)",
+            "INSERT INTO transfers(account,post_id,variant,filename,size,digest) VALUES('test',99,'original','a.png',1,'x')",
+        ] {
+            sqlx::query(sql).execute(&db.db).await?;
+        }
+        p.data.posts.clear();
+        let (o, stop) = (Options::default(), AtomicBool::new(false));
+        // The share vanished while the stash was open, then before a restart.
+        assert!(db.reconcile(&p, &o, &stop).await.is_err());
+        assert!(db.repair(&p, &stop).await.is_err());
+        db.db.close().await;
+        let db = connect(locations(root, &base, local)?).await?;
+        assert!(db.reconcile(&p, &o, &stop).await.is_err());
+        assert!(db.transfer(&p, &o, &stop, |_| {}).await.is_err());
+        assert_eq!(db.known("test").await?, HashSet::from([99]));
+        assert_eq!(db.queue("queued", 9).await?.len(), 1);
+        assert_eq!(db.history(9).await?.len(), 1);
+        Ok(())
+    }
 }

@@ -20,6 +20,8 @@ Adw.ApplicationWindow window {
         StackPage {
           name: "search";
           child: Box search_box {
+            hexpand: false;
+            halign: center;
             styles ["search-box"]
             SearchEntry search { width-request: 440; hexpand: true; }
             Button filter_help { styles ["flat"] }

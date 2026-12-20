@@ -80,7 +80,7 @@ Treat budgets as ceilings, never preallocate them. Reduce them on low-memory sys
 - [x] **M2 — Progressive Explorer.** Implement virtualization, caching, adaptive scheduling, badges and Performance preferences. Test rapid scrolling, reversal, filtering, resizing, stale completions, cache corruption, eviction and cache clearing. Confirm visible images sharpen without layout jumps or incorrect tile reuse.
 - [x] **M3 — Viewer and search.** Implement progressive viewer, filmstrip, GIF/video playback, tag counts, autocomplete and include/exclude filters. Verify keyboard navigation, single hover playback, oversize images, missing codecs and return to the same grid position.
 - [x] **M4 — Provider and downloads.** Add connection, paged favorites, filters, filename preview, JSON export and persistent transfers. Mock limits, authentication errors, interrupted downloads, partial writes, checksum mismatches and disk-full recovery before live testing.
-- [ ] **M5 — Sync and MVP.** Add schedules, reconciliation, metadata refresh, history and repair. Test newly favorited old posts, partial scans, removed favorites, offline mounts and restart after a crash. Confirm personal metadata and originals survive.
+- [x] **M5 — Sync and MVP.** Add schedules, reconciliation, metadata refresh, history and repair. Test newly favorited old posts, partial scans, removed favorites, offline mounts and restart after a crash. Confirm personal metadata and originals survive.
 - [ ] **M6 — Organization and release.** Add multiple accounts, collections, saved searches, personal notes, privacy controls, backup/restore and optional reorganization. Validate portability, keyboard access, scaling, Flatpak permissions and performance before release.
 
 ## Benchmark protocol
@@ -102,3 +102,10 @@ Measure p50/p95 preview and sharpening latency, frame times, dropped frames, cac
 ## Progress
 
 Keep entries under 10 lines. Older entries live in docs/progress-archive.md.
+
+### 2026-12-20 — M5 finished, M6 features and compact interface
+
+- Added schedules, quick and full scans, crash recovery, accounts with Secret Service, collections, saved searches, personal tags, notes, privacy options, backup/restore and journaled file moves. Migration 0005. Rebuilt all pages and the viewer inside the main window to match design/reference/Compact.
+- Verified with the commands in AGENTS.md: fmt, clippy, 46 unit tests, Meson build and the window test in an invisible KWin session at 1200 × 820.
+- Release benchmark, generated PNGs hard-linked on local storage, 16 threads, 31 GiB RAM, virtual display. 10k files: first preview 0.11 s, loaded 0.42 s, queries 7 to 30 ms, 169 MiB. 100k files: first preview 0.10 s, loaded 3.6 s, queries 49 to 158 ms (target 150), sort 52 ms, 341 MiB. Both: frames 16.7 ms p50, p95 and max, idle CPU 0.2%.
+- M6 stays open for the release checks listed in HANDOFF.md.

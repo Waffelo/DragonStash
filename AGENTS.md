@@ -16,8 +16,10 @@ export BLUEPRINT_COMPILER=/tmp/ds-blueprint/blueprint-compiler.py   # if not in 
 cargo fmt --check
 cargo clippy --locked --all-targets --message-format short -- -D warnings
 cargo test --locked --quiet [name]
-# Opens a real window, needs a desktop. Writes PNGs to the given folder.
-DRAGONSTASH_SCREENSHOTS=/tmp/ds-shots cargo test --locked explorer_smoke -- --ignored
+# Window test in an invisible KWin session. Never open test windows on the user's desktop.
+DRAGONSTASH_SCREENSHOTS=/tmp/ds-shots tools/headless.sh cargo test --locked explorer_smoke -- --ignored
+# Benchmark, run alone.
+DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_library -- --ignored --nocapture
 ```
 
 ## Code map
