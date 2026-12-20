@@ -23,7 +23,7 @@ use tokio::task::spawn_blocking;
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Provider details linked to verified local bytes.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq)]
 pub struct PostInfo {
     pub id: i64,
     pub account: String,
@@ -48,7 +48,7 @@ pub fn kind(path: &Path) -> Kind {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Item {
     pub id: i64,
     pub path: PathBuf,

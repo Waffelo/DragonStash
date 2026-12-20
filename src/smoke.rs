@@ -330,12 +330,15 @@ fn explorer_smoke() {
     let provider = dir.path().join("provider");
     fixtures(&provider, &["--provider", "--count", "3"]);
     syncing::smoke(&s, provider, &wait);
+    live_rows(&s, &root, dir.path(), &wait);
     // An empty folder offers setup, and a backup brings the index back.
     let (empty, saved) = (dir.path().join("empty"), dir.path().join("saved.sqlite"));
     std::fs::create_dir(&empty).unwrap();
     let dest = saved.clone();
     glib::MainContext::default()
-        .block_on(engine::with(root, async move |db| db.backup(&dest).await))
+        .block_on(engine::with(root.clone(), async move |db| {
+            db.backup(&dest).await
+        }))
         .unwrap();
     s.load(empty, vec![]);
     wait();
@@ -345,9 +348,85 @@ fn explorer_smoke() {
     wait();
     wait();
     assert_eq!(s.page.get(), Page::Library(View::All));
-    assert_eq!(s.model.n_items(), 300);
+    assert_eq!(s.model.n_items(), 306);
     window.close();
     PROBLEMS.with_borrow(|p| assert!(p.is_empty(), "{}", p.join("\n")));
+}
+
+/// Files saved by a sync appear without moving what is on screen.
+fn live_rows(s: &Explorer, root: &Path, dir: &Path, wait: &dyn Fn()) {
+    s.load(root.to_owned(), vec![]);
+    wait();
+    s.go(Page::Library(View::All));
+    let more = dir.join("more");
+    fixtures(&more, &["--count", "306"]);
+    let add = |names: std::ops::Range<usize>| {
+        let files = names
+            .map(|i| more.join(format!("Summit {i:04}.png")))
+            .collect();
+        glib::MainContext::default()
+            .block_on(engine::with(root.to_owned(), async move |db| {
+                db.import(files).await
+            }))
+            .unwrap();
+        s.grow();
+        pump(500, || s.live.running.get());
+    };
+    let adj = s.get::<gtk::ScrolledWindow>("gallery").vadjustment();
+    let pill = s.get::<gtk::Button>("new_files");
+    assert_eq!((s.filtered.n_items(), adj.value()), (300, 0.));
+    add(300..301);
+    assert_eq!((s.filtered.n_items(), adj.value()), (301, 0.));
+    assert!(s.at(0).unwrap().path.ends_with("Summit 0300.png"));
+    assert!(!pill.is_visible());
+
+    adj.set_value(900.);
+    pump(400, || false);
+    // Which tile is where, as seen by the user.
+    let seen = || {
+        let gallery = s.get::<gtk::ScrolledWindow>("gallery");
+        let mut tiles: Vec<_> = s
+            .tiles
+            .bound
+            .borrow()
+            .values()
+            .filter_map(|b| {
+                let r = b.picture.compute_bounds(&gallery)?;
+                let shown = r.y() + r.height() > 0. && r.y() < gallery.height() as f32;
+                shown.then(|| (r.y() as i32, r.x() as i32, b.source.path.clone()))
+            })
+            .collect();
+        tiles.sort();
+        tiles
+    };
+    let before = (adj.value(), seen());
+    assert!(before.0 > 800. && before.1.len() > 5);
+    add(301..306);
+    assert_eq!(s.filtered.n_items(), 301);
+    assert_eq!(pill.label().as_deref(), Some("Show 5 new files"));
+    assert_eq!((adj.value(), seen()), before);
+    shot(s, "new-files");
+    // The full reload after a sync keeps the view as well.
+    let missing = || s.all().filter(|o| item(o).missing).count();
+    let lost = missing();
+    let gone = root.join("Summit 0000.png");
+    std::fs::rename(&gone, dir.join("gone.png")).unwrap();
+    s.refresh();
+    wait();
+    assert!(pill.is_visible() && s.filtered.n_items() == 301);
+    assert_eq!((adj.value(), seen()), before);
+    assert_eq!(missing(), lost + 1);
+    std::fs::rename(dir.join("gone.png"), &gone).unwrap();
+    s.grow();
+    pump(500, || s.live.running.get());
+    assert_eq!(missing(), lost);
+    assert_eq!((adj.value(), seen()), before);
+
+    adj.set_value(0.);
+    pump(500, || false);
+    assert_eq!((s.filtered.n_items(), adj.value()), (306, 0.));
+    assert!(!pill.is_visible());
+    assert!(s.at(0).unwrap().path.ends_with("Summit 0305.png"));
 }
 
 /// Timings on a generated index. Run alone, in a release build:

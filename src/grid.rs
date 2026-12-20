@@ -22,7 +22,7 @@ pub struct Tiles {
 
 pub struct Binding {
     ticket: Ticket,
-    source: Source,
+    pub source: Source,
     pub picture: gtk::Picture,
     pub quality: i32,
     texture: Option<gdk::MemoryTexture>,

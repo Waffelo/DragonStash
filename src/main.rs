@@ -3,6 +3,7 @@ mod engine;
 mod grid;
 mod inspector;
 mod library;
+mod live;
 mod media;
 mod preferences;
 mod scheduler;
@@ -72,6 +73,7 @@ struct State {
     notice: RefCell<Option<String>>,
     notices: Cell<u32>,
     narrow: Cell<bool>,
+    live: live::Live,
 }
 fn item(o: &glib::Object) -> Item {
     o.downcast_ref::<glib::BoxedAnyObject>()
@@ -218,6 +220,7 @@ impl Explorer {
                             s.save_note();
                             s.close_viewer();
                             s.pages.remove_all();
+                            s.forget_held();
                             s.root.replace(Some(root.clone()));
                             s.groups.replace(Groups::default());
                             s.search.set_query("");
@@ -290,27 +293,6 @@ impl Explorer {
             s.schedule();
         });
     }
-    fn replace_rows(&self, fresh: &[gio::ListStore]) {
-        self.save_note();
-        let ids: std::collections::HashSet<_> = self.chosen().iter().map(item_id).collect();
-        let adj = self.get::<gtk::ScrolledWindow>("gallery").vadjustment();
-        let top = adj.value();
-        self.pages.splice(0, self.pages.n_items(), fresh);
-        let keep = gtk::Bitset::new_empty();
-        for i in 0..self.filtered.n_items() {
-            if self
-                .filtered
-                .item(i)
-                .as_ref()
-                .is_some_and(|o| ids.contains(&item_id(o)))
-            {
-                keep.add(i);
-            }
-        }
-        let mask = gtk::Bitset::new_range(0, self.filtered.n_items());
-        self.selection.set_selection(&keep, &mask);
-        glib::idle_add_local_once(move || adj.set_value(top));
-    }
     fn refresh(&self) {
         if self.working.get() {
             return;
@@ -321,6 +303,7 @@ impl Explorer {
     }
 
     fn filter(&self) {
+        self.release();
         self.reset_generation();
         let matches = search::predicate(&self.search.query());
         let view = match self.page.get() {
@@ -346,6 +329,7 @@ impl Explorer {
         self.visibility();
     }
     fn resort(&self) {
+        self.release();
         let random = self.page.get() == Page::Library(View::Random);
         let (sort, seed) = (self.settings.borrow().sort, self.seed.get() as u64);
         let mix = move |id: i64| {
@@ -678,6 +662,7 @@ impl Explorer {
             grid.scroll_to(at, gtk::ListScrollFlags::FOCUS, None);
             grid.grab_focus();
         }
+        self.release_at_top();
         self.schedule();
     }
 
@@ -1028,6 +1013,7 @@ impl Explorer {
                     s.choose_stash();
                 }
             });
+        self.install_live();
         let window = self.get::<adw::ApplicationWindow>("window");
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1189,6 +1175,7 @@ fn show(app: Option<&adw::Application>) -> Explorer {
         notice: Default::default(),
         notices: Cell::new(0),
         narrow: Cell::new(false),
+        live: Default::default(),
     }));
     let s = explorer.clone();
     glib::spawn_future_local(async move {

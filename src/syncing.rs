@@ -188,6 +188,8 @@ impl Explorer {
         self.sync.progress.replace(Some(p));
         self.show_status();
         if changed {
+            // A new job means the one before it is finished.
+            self.grow();
             self.sync_changed();
         } else {
             self.draw_progress();

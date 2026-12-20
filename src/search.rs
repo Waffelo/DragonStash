@@ -350,6 +350,9 @@ impl Search {
         self.popup.popdown();
         self.counts.replace(counts);
     }
+    pub fn learn(&self, items: &[Item]) {
+        self.counts.borrow_mut().add(items);
+    }
     pub fn adjust(&self, name: &str, delta: isize) {
         self.counts.borrow_mut().adjust("personal", name, delta);
     }

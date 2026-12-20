@@ -86,26 +86,36 @@ Adw.ApplicationWindow window {
                       Label item_count { styles ["subtle"] }
                       Box { hexpand: true; }
                     }
-                    Stack stack {
+                    Overlay {
                       vexpand: true;
-                      Box empty {
-                        orientation: vertical;
-                        spacing: 12;
-                        valign: center;
-                        halign: center;
-                        Label empty_label { wrap: true; justify: center; styles ["subtle"] }
-                        Button empty_action { halign: center; styles ["accent-button"] }
-                      }
-                      ScrolledWindow gallery {
-                        hscrollbar-policy: never;
-                        GridView grid {
-                          min-columns: 1;
-                          max-columns: 4;
-                          enable-rubberband: true;
-                          // Arrow keys move between files, Tab leaves the grid.
-                          tab-behavior: item;
-                          accessibility { label: "Media files"; }
+                      child: Stack stack {
+                        vexpand: true;
+                        Box empty {
+                          orientation: vertical;
+                          spacing: 12;
+                          valign: center;
+                          halign: center;
+                          Label empty_label { wrap: true; justify: center; styles ["subtle"] }
+                          Button empty_action { halign: center; styles ["accent-button"] }
                         }
+                        ScrolledWindow gallery {
+                          hscrollbar-policy: never;
+                          GridView grid {
+                            min-columns: 1;
+                            max-columns: 4;
+                            enable-rubberband: true;
+                            // Arrow keys move between files, Tab leaves the grid.
+                            tab-behavior: item;
+                            accessibility { label: "Media files"; }
+                          }
+                        }
+                      };
+                      [overlay] Button new_files {
+                        visible: false;
+                        halign: center;
+                        valign: start;
+                        margin-top: 12;
+                        styles ["accent-button", "new-files"]
                       }
                     }
                   };

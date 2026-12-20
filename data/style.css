@@ -8,6 +8,7 @@ button:focus-visible, dropdown > button:focus-visible, switch:focus-visible, ent
 .toolbar button.toggle:checked {background:none;}
 .accent-toggle:checked {color:@ds_accent; background:none;}
 .accent-button {background:@ds_accent; color:#171717; font-weight:bold;}
+.new-files {box-shadow:0 2px 8px alpha(black,0.5);}
 .accent-button:hover {background:lighter(@ds_accent);}
 .accent-text {color:@ds_accent; font-weight:bold;}
 .subtle {color:@ds_dim;}
