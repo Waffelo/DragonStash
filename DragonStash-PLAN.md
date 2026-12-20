@@ -1,6 +1,6 @@
 # DragonStash — Linux desktop implementation plan
 
-**Status** Design approved for compact mode. Implementation pending. This document is the project brief for OpenCode. Performance numbers are starting targets to test.
+**Status** Design approved for compact mode. M1 verified. M2 is next. Performance numbers are starting targets to test.
 
 ## Start here with OpenCode
 
@@ -76,7 +76,7 @@ Treat budgets as ceilings, never preallocate them. Reduce them on low-memory sys
 
 ## Milestones and acceptance checks
 
-- [ ] **M1 — Local foundation.** Build a runnable GTK shell, create/open a stash, migrate SQLite and import local fixtures. Display the compact grid and inspector. Verify reopening offline, persisted relative paths, duplicate imports and a missing file.
+- [x] **M1 — Local foundation.** Build a runnable GTK shell, create/open a stash, migrate SQLite and import local fixtures. Display the compact grid and inspector. Verify reopening offline, persisted relative paths, duplicate imports and a missing file.
 - [ ] **M2 — Progressive Explorer.** Implement virtualization, caching, adaptive scheduling, badges and Performance preferences. Test rapid scrolling, reversal, filtering, resizing, stale completions, cache corruption, eviction and cache clearing. Confirm visible images sharpen without layout jumps or incorrect tile reuse.
 - [ ] **M3 — Viewer and search.** Implement progressive viewer, filmstrip, GIF/video playback, tag counts, autocomplete and include/exclude filters. Verify keyboard navigation, single hover playback, oversize images, missing codecs and return to the same grid position.
 - [ ] **M4 — Provider and downloads.** Add connection, paged favorites, filters, filename preview, JSON export and persistent transfers. Mock limits, authentication errors, interrupted downloads, partial writes, checksum mismatches and disk-full recovery before live testing.
@@ -101,4 +101,28 @@ Measure p50/p95 preview and sharpening latency, frame times, dropped frames, cac
 
 ## Progress
 
-No implementation or benchmarks run yet. For each milestone record the date, files changed, build and test commands, observed results, unresolved risks and next step.
+### 2026-12-20 — M1 local foundation
+
+- Added .gitignore, Cargo.toml, Cargo.lock, build.rs, meson.build, flatpak/io.github.dragonstash.DragonStash.json, data/explorer.blp, data/style.css, src/main.rs, src/library.rs, migrations/0001_media.sql, tools/fixtures.py, tools/office.html and README.md. Updated this plan.
+- Tested Linux with Rust 1.99.0, GTK 4.20.4, Libadwaita 1.8.6, Meson 1.12.1, gtk4 0.10.3, libadwaita 0.8.1 and SQLx 0.8.6. Blueprint compiler checkout ddf3710 was run from a temporary directory.
+- Commands executed from the repository after dependency fetch, with GUI tests on the desktop
+
+```sh
+export BLUEPRINT_COMPILER=/tmp/ds-blueprint/blueprint-compiler.py
+cargo fmt --check
+cargo build --locked --offline
+cargo test --locked --offline
+cargo clippy --offline --all-targets -- -D warnings
+meson setup build
+meson compile -C build -j 6
+meson compile -C build
+meson test -C build --print-errorlogs
+DRAGONSTASH_SCREENSHOT=/tmp/ds-window.png cargo test --locked --offline explorer_smoke -- --ignored --nocapture
+python3 tools/fixtures.py /tmp/ds-demo
+./build/dragonstash /tmp/ds-m1-stash /tmp/ds-demo/*.png
+```
+
+- Native builds, formatting, Clippy, seven storage tests, one Meson suite and the separate GTK test passed. Verified creation, migration, relative paths, duplicate handling, reopen without network credentials, missing files and restoration. The first screenshot exposed one tile per row. Fixed tile measurement and verified four columns, selection and inspector at 1200 × 820 with 24 generated images. GTK reported a desktop dark-theme setting warning.
+- Claude Code reviewed storage separately. Added tests for changed files, symlinks, conflicting rows and simulated unmounted media. NVIDIA SkillSpector c41a67a static scans rated all three SKILL.md files low overall. The visualization instructions triggered a saved-state finding. A larger scan including its helper scripts terminated before completion. No external skills installed.
+- Risks include unverified Flatpak packaging (flatpak-builder unavailable), physical network disconnects, UTF-8 filenames, unsandboxed GdkPixbuf decoding and memory growing with item count. Figma quota blocked node 8-11. Visual comparison is pending. No benchmarks or live provider calls.
+- Next implement M2 virtualization and bounded progressive decoding with generation, revision and quality checks. Verify Glycin and Flatpak support early.
