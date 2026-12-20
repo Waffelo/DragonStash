@@ -52,6 +52,6 @@ Open **Sync & accounts** and choose **Add account**. To try it without an accoun
 python3 tools/fixtures.py "$(mktemp -d)/provider" --provider
 ```
 
-**Sync now** checks favorites and downloads new files. Quick syncs stop at known favorites. A full sync runs at least weekly and is the only one that marks posts as unfavorited. Local files are always kept. Schedules run while DragonStash is open. Interrupted downloads stay queued and restart from zero.
+**Sync now** checks favorites and downloads new files. Quick syncs stop at known favorites. A full sync runs at least weekly and is the only one that marks posts as unfavorited. Local files are always kept. Schedules run while DragonStash is open. Interrupted downloads stay queued and continue where they stopped if the server allows it.
 
 The e621 mode is experimental and has only been tested against mock responses. API keys are stored in the system keyring. Account requests are read-only and media requests carry no credentials. Archive only what you are allowed to, follow the [provider rules](https://e621.net/wiki_pages/2425), and use data exports for bulk research.

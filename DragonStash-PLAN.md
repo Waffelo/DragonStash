@@ -106,6 +106,6 @@ Keep entries under 10 lines. Older entries live in docs/progress-archive.md.
 ### 2026-12-20 — M5 finished, M6 features and compact interface
 
 - Added schedules, quick and full scans, crash recovery, accounts with Secret Service, collections, saved searches, personal tags, notes, privacy options, backup/restore and journaled file moves. Migration 0005. Rebuilt all pages and the viewer inside the main window to match design/reference/Compact.
-- Verified with the commands in AGENTS.md: fmt, clippy, 47 unit tests, Meson build and the window test in an invisible KWin session at 1200 × 820, 1x and 2x scale.
+- Verified with the commands in AGENTS.md: fmt, clippy, 48 unit tests, Meson build and the window test in an invisible KWin session at 1200 × 820, 1x and 2x scale.
 - Release benchmark, generated PNGs hard-linked on local storage, 16 threads, 31 GiB RAM, virtual display. 10k files: first preview 0.11 s, loaded 0.42 s, queries 7 to 30 ms, 169 MiB. 100k files: first preview 0.10 s, loaded 3.6 s, queries 32 to 43 ms median of seven (target 150), sort 52 ms, 344 MiB. Both: frames 16.7 ms p50, p95 and max, idle CPU 0.2%.
 - M6 stays open for the release checks listed in HANDOFF.md.

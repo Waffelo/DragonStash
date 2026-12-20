@@ -115,6 +115,8 @@ pub fn example(template: &str) -> Result<String> {
 }
 
 pub const PART: &str = ".dragonstash-part-";
+/// Named by checksum so a later run continues the same bytes.
+const RESUME: &str = ".dragonstash-resume-";
 
 #[derive(Clone, Debug)]
 pub struct Transfer {
@@ -778,15 +780,22 @@ fn part(folder: &Path) -> std::io::Result<NamedTempFile> {
 /// Remove partial files left by a crash. Recent ones may belong to another window.
 fn sweep(folder: &Path) {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let old = || {
-            entry
-                .metadata()
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|m| m.modified().ok()?.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > 3600)
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let keep = if name.starts_with(PART) {
+            3600
+        } else if name.starts_with(RESUME) {
+            7 * 86400
+        } else {
+            continue;
         };
-        if entry.file_name().to_string_lossy().starts_with(PART) && old() {
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > keep);
+        if old {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -837,10 +846,33 @@ async fn copy_verified(
         ensure!(matches(&dest)?, "Destination exists with different content");
         return Ok(dest);
     }
-    let mut tmp = part(&ensure_folder(root, relative)?)?;
+    let folder = ensure_folder(root, relative)?;
     if let Some(session) = &provider.session {
-        session.save(a, tmp.as_file_mut(), stop, progress).await?;
-    } else {
+        use rustix::fs::{Mode, OFlags, open};
+        let partial = folder.join(format!("{RESUME}{}", a.checksum));
+        let mut file = File::from(open(
+            &partial,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        file.try_lock()
+            .ok()
+            .context("Another window is downloading this file")?;
+        let saved = session.save(a, &mut file, stop, progress).await;
+        if saved.is_err() && file.metadata()?.len() == 0 {
+            fs::remove_file(&partial)?;
+        }
+        saved?;
+        file.sync_all()?;
+        if !matches(&partial)? {
+            fs::remove_file(&partial)?;
+            bail!("Size or checksum mismatch");
+        }
+        super::organize::rename(&partial, &dest)?;
+        return Ok(dest);
+    }
+    let mut tmp = part(&folder)?;
+    {
         let mut file = File::open(source)?;
         let mut buffer = [0; 65536];
         loop {

@@ -5,7 +5,7 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 ## State
 
 - M1 to M5 done. M6 features are in, release checks are not.
-- All commands in `AGENTS.md` pass: fmt, clippy, 47 unit tests, window test at 1x and 2x scale, plus `meson compile -C build`.
+- All commands in `AGENTS.md` pass: fmt, clippy, 48 unit tests, window test at 1x and 2x scale, plus `meson compile -C build`.
 - `.claude/worktrees/m5-m6` belongs to an older session with no code changes. This branch replaces it.
 - `design/reference/Compact/` and two PNGs beside it are the user's untracked files. Left uncommitted on purpose.
 
@@ -18,7 +18,7 @@ Updated 2026-12-20 by Claude Code. Branch `feat/m5-m6-compact-ui`, based on `mai
 
 ## Known gaps
 
-- Transfers run one at a time and restart from zero after a pause. No range resume.
+- Transfers run one at a time. e621 downloads resume when the server confirms the byte range, offline-folder copies restart.
 - Schedules run only while the app is open.
 - All item metadata stays in memory, about 340 MiB at 100k files.
 - The Downloads list shows the first 200 rows.

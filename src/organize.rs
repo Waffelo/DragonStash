@@ -48,7 +48,7 @@ fn ids(media: &[i64]) -> Result<String> {
 }
 
 // Rename without ever replacing an existing file.
-fn rename(from: &Path, to: &Path) -> Result<()> {
+pub fn rename(from: &Path, to: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
         .with_context(|| format!("Cannot move to {}", to.display()))

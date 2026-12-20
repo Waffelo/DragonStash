@@ -126,7 +126,12 @@ impl ClientSession {
             match build().send().await {
                 Ok(response) => {
                     let status = response.status();
-                    if status == StatusCode::OK {
+                    if matches!(
+                        status,
+                        StatusCode::OK
+                            | StatusCode::PARTIAL_CONTENT
+                            | StatusCode::RANGE_NOT_SATISFIABLE
+                    ) {
                         return Ok(response);
                     }
                     if matches!(status.as_u16(), 401 | 403) {
@@ -177,6 +182,10 @@ impl ClientSession {
                     stop,
                 )
                 .await?;
+            ensure!(
+                response.status() == StatusCode::OK,
+                "Unexpected favorites response"
+            );
             let mut data = Vec::new();
             while let Some(bytes) = response.chunk().await? {
                 ensure!(
@@ -237,14 +246,67 @@ impl ClientSession {
         stop: &AtomicBool,
         progress: &impl Fn(u64),
     ) -> Result<()> {
+        self.fetch(check_url(&a.name)?, a, out, stop, progress)
+            .await
+    }
+    /// Continue a partial file only when the server confirms the exact range.
+    async fn fetch(
+        &self,
+        url: Url,
+        a: &Asset,
+        out: &mut File,
+        stop: &AtomicBool,
+        progress: &impl Fn(u64),
+    ) -> Result<()> {
         use md5::{Digest, Md5};
-        let url = check_url(&a.name)?;
-        let mut response = self.get(|| self.client.get(url.clone()), stop).await?;
-        if let Some(size) = response.content_length() {
-            ensure!(size == a.size, "Remote size changed. Scan again.");
-        }
         let mut hash = Md5::new();
-        let mut n = 0;
+        out.rewind()?;
+        let mut n = std::io::copy(out, &mut hash)?;
+        if n == a.size && format!("{:x}", hash.clone().finalize()) == a.checksum {
+            return Ok(());
+        }
+        let reset = |out: &mut File| -> Result<()> {
+            out.set_len(0)?;
+            Ok(out.rewind()?)
+        };
+        if n >= a.size {
+            reset(out)?;
+            (n, hash) = (0, Md5::new());
+        }
+        let mut response = self
+            .get(
+                || {
+                    let request = self.client.get(url.clone());
+                    if n > 0 {
+                        request.header(header::RANGE, format!("bytes={n}-"))
+                    } else {
+                        request
+                    }
+                },
+                stop,
+            )
+            .await?;
+        if response.status() == StatusCode::OK {
+            // Full content, either as asked or because ranges are unsupported.
+            reset(out)?;
+            (n, hash) = (0, Md5::new());
+        } else {
+            let range = format!("bytes {n}-{}/{}", a.size - 1, a.size);
+            let sent = response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            if n == 0
+                || response.status() != StatusCode::PARTIAL_CONTENT
+                || sent != Some(range.as_str())
+            {
+                reset(out)?;
+                bail!("The server could not resume this file. Retry to start over.");
+            }
+        }
+        if let Some(size) = response.content_length() {
+            ensure!(size == a.size - n, "Remote size changed. Scan again.");
+        }
         while let Some(data) = response.chunk().await? {
             ensure!(!stop.load(Ordering::Relaxed), "Paused");
             n += data.len() as u64;
@@ -253,10 +315,11 @@ impl ClientSession {
             out.write_all(&data)?;
             progress(n);
         }
-        ensure!(
-            n == a.size && format!("{:x}", hash.finalize()) == a.checksum,
-            "Size or checksum mismatch"
-        );
+        ensure!(n == a.size, "The download ended early. Retry to continue.");
+        if format!("{:x}", hash.finalize()) != a.checksum {
+            reset(out)?;
+            bail!("Size or checksum mismatch");
+        }
         Ok(())
     }
 }
@@ -357,6 +420,90 @@ mod tests {
         assert_eq!(posts.len(), 2);
         assert!(posts[0].unavailable && !posts[1].unavailable);
         assert_eq!(posts[0].score, Some(2));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn interrupted_download_resumes_only_with_a_matching_range() -> Result<()> {
+        use md5::{Digest, Md5};
+        use std::io::{BufRead, BufReader};
+        let body: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let asset = Asset {
+            name: String::new(),
+            size: body.len() as u64,
+            checksum: format!("{:x}", Md5::digest(&body)),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = Url::parse(&format!("http://{}/data/a.png", listener.local_addr()?))?;
+        let content = body.clone();
+        // Cut off, resumed, wrong range, then a server without range support.
+        let server = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut range = String::new();
+                for line in BufReader::new(&stream).lines() {
+                    let line = line.unwrap().to_lowercase();
+                    if let Some(r) = line.strip_prefix("range: ") {
+                        range = r.to_owned();
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                seen.push(range);
+                let (head, data) = match step {
+                    0 => ("200 OK\r\nContent-Length: 5000", &content[..2000]),
+                    1 => (
+                        "206 Partial Content\r\nContent-Range: bytes 2000-4999/5000\r\nContent-Length: 3000",
+                        &content[2000..],
+                    ),
+                    2 => (
+                        "206 Partial Content\r\nContent-Range: bytes 0-4999/5000\r\nContent-Length: 5000",
+                        &content[..],
+                    ),
+                    _ => ("200 OK\r\nContent-Length: 5000", &content[..]),
+                };
+                write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n").unwrap();
+                let _ = stream.write_all(data);
+            }
+            seen
+        });
+        let c = ClientSession::new("fixture")?;
+        let stop = AtomicBool::new(false);
+        let read = |f: &mut File| -> Result<Vec<u8>> {
+            let mut v = vec![];
+            f.rewind()?;
+            f.read_to_end(&mut v)?;
+            Ok(v)
+        };
+        let mut file = tempfile::tempfile()?;
+        assert!(
+            c.fetch(url.clone(), &asset, &mut file, &stop, &|_| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(read(&mut file)?, &body[..2000]);
+        c.fetch(url.clone(), &asset, &mut file, &stop, &|_| {})
+            .await?;
+        assert_eq!(read(&mut file)?, body);
+        // Already complete, so no request is made.
+        c.fetch(url.clone(), &asset, &mut file, &stop, &|_| {})
+            .await?;
+        file.set_len(10)?;
+        assert!(
+            c.fetch(url.clone(), &asset, &mut file, &stop, &|_| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(file.metadata()?.len(), 0);
+        file.rewind()?;
+        file.write_all(b"damaged")?;
+        c.fetch(url, &asset, &mut file, &stop, &|_| {}).await?;
+        assert_eq!(read(&mut file)?, body);
+        assert_eq!(
+            server.join().unwrap(),
+            ["", "bytes=2000-", "bytes=10-", "bytes=7-"]
+        );
         Ok(())
     }
 }
