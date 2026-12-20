@@ -33,6 +33,8 @@ DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_l
 
 ## Rules
 
+- For UI work read `.claude/skills/dragonstash-compact/SKILL.md`. For changes to file tags follow `docs/metadata.md`.
+
 - Work on the first unchecked milestone with local fixtures. Check it off only after verifying its acceptance checks, then add a short entry under **Progress**.
 - Match `design/reference/Compact/`. Other mockups are obsolete.
 - Before any visible change, open the matching Compact PNG and read **Compact defaults** in the plan. Afterwards compare a 1200 × 820 test screenshot with it. Keep everything flat: solid fills, 1 px lines, 3 px corners, no shadows, gradients, pills or decorative motion. If the mockups do not cover something, reuse an existing control and ask.
