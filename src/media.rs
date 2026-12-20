@@ -1,11 +1,16 @@
 //! Synchronous worker-side decoding. Only immutable pixel data crosses into GTK.
 use anyhow::{Context, Result, bail, ensure};
-use gtk::{gdk_pixbuf::Pixbuf, glib::Bytes};
+use gst::prelude::{ElementExt, ElementExtManual};
+use gtk::{
+    gdk_pixbuf::{Colorspace, Pixbuf},
+    glib::{self, Bytes},
+};
 use std::{
     fs::File,
     io::{Read, Seek},
     path::Path,
     process::{Command, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -81,11 +86,15 @@ pub fn decode(path: &Path, size: i32) -> Result<Preview> {
         || magic.starts_with(b"OggS")
         || &magic[8..] == b"AVI "
         || matches!(&magic[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide");
-    let (pixels, badge) = if webp || iso_still {
+    let (pixels, badge) = if (webp || iso_still) && have_tools() {
         // Many Linux hosts ship neither a WebP nor an AVIF Pixbuf loader.
         (poster(path, size)?.0, None)
     } else if movie {
-        poster(path, size)?
+        if have_tools() {
+            poster(path, size)?
+        } else {
+            gst_poster(path, size)?
+        }
     } else {
         ensure!(
             path.metadata()?.len() <= 128 << 20,
@@ -171,6 +180,90 @@ fn duration_badge(seconds: f64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// Sandboxed installs may lack the command line tools.
+fn have_tools() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        ["ffmpeg", "ffprobe"].iter().all(|tool| {
+            Command::new(tool)
+                .arg("-version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    })
+}
+
+/// First frame through GStreamer. Runs in this process and can only check the
+/// size of the scaled frame, so the separate tools are preferred.
+fn gst_poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
+    gst::init()?;
+    let uri = glib::filename_to_uri(std::path::absolute(path)?, None)?;
+    let range = gst::IntRange::new(1, size);
+    let sink = gst_app::AppSink::builder()
+        .caps(
+            &gst::Caps::builder("video/x-raw")
+                .field("format", "RGBA")
+                .field("width", range)
+                .field("height", range)
+                .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+                .build(),
+        )
+        .build();
+    let player = gst::ElementFactory::make("playbin")
+        .property("uri", uri.as_str())
+        .property("video-sink", &sink)
+        .property_from_str("flags", "video+force-sw-decoders")
+        .build()?;
+    let read = || -> Result<(Pixbuf, Option<String>)> {
+        player.set_state(gst::State::Paused)?;
+        let bus = player.bus().context("No playback bus")?;
+        let start = Instant::now();
+        let sample = loop {
+            if let Some(sample) = sink.try_pull_preroll(gst::ClockTime::from_mseconds(50)) {
+                break sample;
+            }
+            if let Some(m) = bus.pop_filtered(&[gst::MessageType::Error])
+                && let gst::MessageView::Error(e) = m.view()
+            {
+                bail!("{}", e.error());
+            }
+            ensure!(start.elapsed().as_secs() < 8, "Preview timed out");
+        };
+        let caps = sample
+            .caps()
+            .and_then(|c| c.structure(0))
+            .context("Missing video format")?;
+        let (w, h) = (caps.get::<i32>("width")?, caps.get::<i32>("height")?);
+        let data = sample
+            .buffer()
+            .context("Missing video frame")?
+            .map_readable()?;
+        ensure!(
+            data.len() == w as usize * h as usize * 4,
+            "Unsupported frame layout"
+        );
+        let seconds = player
+            .query_duration::<gst::ClockTime>()
+            .map_or(0., |d| d.mseconds() as f64 / 1000.);
+        let image = Pixbuf::from_bytes(
+            &Bytes::from(&data[..]),
+            Colorspace::Rgb,
+            true,
+            8,
+            w,
+            h,
+            w * 4,
+        );
+        Ok((image, Some(duration_badge(seconds))))
+    };
+    let result = read();
+    let _ = player.set_state(gst::State::Null);
+    result
+}
+
 fn poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
     let mut metadata = String::new();
     run(
@@ -221,7 +314,6 @@ fn poster(path: &Path, size: i32) -> Result<(Pixbuf, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gtk::gdk_pixbuf::Colorspace;
 
     #[test]
     fn bounded_still_ignores_misleading_extension() -> Result<()> {
@@ -291,6 +383,12 @@ mod tests {
         let preview = decode(&path, 64)?;
         assert_eq!(preview.badge.as_deref(), Some("0:01"));
         assert_eq!((preview.width, preview.height), (64, 38));
+        // The fallback keeps the shape and reports the same length.
+        let (frame, badge) = gst_poster(&path, 64)?;
+        assert_eq!(badge.as_deref(), Some("0:01"));
+        assert!(frame.width() <= 64 && (36..=40).contains(&frame.height()));
+        std::fs::write(&path, b"GIF89a but not really a picture")?;
+        assert!(gst_poster(&path, 64).is_err());
         Ok(())
     }
 }
