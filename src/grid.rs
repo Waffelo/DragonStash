@@ -13,6 +13,7 @@ pub struct Tiles {
     motion: Cell<Motion>,
     settle: RefCell<Option<glib::SourceId>>,
     hover: RefCell<Option<(usize, viewer::Hover)>>,
+    hover_delay: RefCell<Option<glib::SourceId>>,
     /// Looping tiles, limited to AUTOPLAY at once.
     pub auto: RefCell<HashMap<usize, (Ticket, viewer::Hover)>>,
     pointer: Cell<Option<usize>>,
@@ -297,7 +298,9 @@ impl Explorer {
             let menu = gtk::GestureClick::builder().button(3).build();
             let a = s.clone();
             menu.connect_pressed(move |g, _, _, _| {
-                if let Some(at) = a.tiles.bound.borrow().get(&id).map(|b| b.ticket.id) {
+                // Selection synchronously rebinds the inspector in this same map.
+                let at = a.tiles.bound.borrow().get(&id).map(|b| b.ticket.id);
+                if let Some(at) = at {
                     a.select_for_menu(at);
                 }
                 if let Some(w) = g.widget() {
@@ -513,6 +516,9 @@ impl Explorer {
         }
     }
     pub fn stop_hover(&self) {
+        if let Some(delay) = self.tiles.hover_delay.take() {
+            delay.remove();
+        }
         self.tiles.pointer.set(None);
         if let Some((id, player)) = self.tiles.hover.take() {
             drop(player);
@@ -523,6 +529,9 @@ impl Explorer {
         }
     }
     fn begin_hover(&self, id: usize) {
+        if self.tiles.pointer.get() == Some(id) {
+            return;
+        }
         self.stop_hover();
         if !self.settings.borrow().hover
             || self.tiles.auto.borrow().contains_key(&id)
@@ -530,14 +539,22 @@ impl Explorer {
         {
             return;
         }
-        self.tiles.pointer.set(Some(id));
-        let Some(ticket) = self.tiles.bound.borrow().get(&id).map(|b| b.ticket) else {
+        let Some(ticket) = self
+            .tiles
+            .bound
+            .borrow()
+            .get(&id)
+            .filter(|b| b.moving && !b.failed)
+            .map(|b| b.ticket)
+        else {
             return;
         };
+        self.tiles.pointer.set(Some(id));
         let s = self.clone();
-        glib::timeout_add_local_once(
+        let delay = glib::timeout_add_local_once(
             Duration::from_millis(self.settings.borrow().hover_ms),
             move || {
+                s.tiles.hover_delay.take();
                 if s.tiles.pointer.get() != Some(id)
                     || !s.get::<adw::ApplicationWindow>("window").is_active()
                 {
@@ -546,6 +563,7 @@ impl Explorer {
                 s.play_hover(id, ticket);
             },
         );
+        self.tiles.hover_delay.replace(Some(delay));
     }
     fn play_hover(&self, id: usize, ticket: Ticket) {
         if let Some(b) = self.tiles.bound.borrow().get(&id)
@@ -553,6 +571,7 @@ impl Explorer {
             && b.picture.is_mapped()
             && !b.failed
             && b.moving
+            && !self.tiles.auto.borrow().contains_key(&id)
         {
             self.tiles.hover.replace(Some((
                 id,
@@ -562,6 +581,7 @@ impl Explorer {
                     self.settings.borrow().hardware,
                 ),
             )));
+            self.schedule();
         }
     }
     pub fn schedule(&self) {

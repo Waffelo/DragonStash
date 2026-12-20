@@ -287,10 +287,12 @@ impl Explorer {
             let s = self.clone();
             open.connect_clicked(move |_| s.open_folder());
             buttons.append(&open);
-            if i.external.is_visible() {
+            if i.external.is_visible()
+                && let Some(id) = post.as_ref().map(|p| p.id)
+            {
                 let view = gtk::Button::with_label("View post");
                 let s = self.clone();
-                view.connect_clicked(move |_| s.open_post());
+                view.connect_clicked(move |_| s.view_stashed_post(id));
                 buttons.append(&view);
             }
             i.facts.append(&buttons);

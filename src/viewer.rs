@@ -112,7 +112,11 @@ fn stream(request: &Play, hardware: bool) -> Result<()> {
                 player.set_property("volume", (volume as f64 / 100.).powi(3));
                 loud = volume;
             }
-            if let Some(at) = player.query_position::<gst::ClockTime>() {
+            // Silent loops have no timeline. Avoid synchronous pipeline
+            // queries on every frame, especially on slow storage.
+            if !request.muted
+                && let Some(at) = player.query_position::<gst::ClockTime>()
+            {
                 let target = clock.seek.swap(NONE, Ordering::Relaxed);
                 if target == NONE {
                     clock.position.store(at.mseconds(), Ordering::Relaxed);
@@ -122,7 +126,8 @@ fn stream(request: &Play, hardware: bool) -> Result<()> {
                     still = moved.is_ok() && !playing;
                 }
             }
-            if clock.length.load(Ordering::Relaxed) == 0
+            if !request.muted
+                && clock.length.load(Ordering::Relaxed) == 0
                 && let Some(d) = player.query_duration::<gst::ClockTime>()
             {
                 clock.length.store(d.mseconds(), Ordering::Relaxed);
@@ -287,10 +292,16 @@ pub fn listen(
     failed: impl Fn(String) + 'static,
 ) -> Hover {
     let player = playback(path, picture, hardware, false, 1080, failed);
-    player.clock.volume.store(volume as u64, Ordering::Relaxed);
+    player.set_volume(volume);
     player
 }
 impl Hover {
+    pub fn set_volume(&self, value: u32) {
+        self.clock
+            .volume
+            .store(value.min(100) as u64, Ordering::Relaxed);
+    }
+
     /// Pause or continue. Returns true if it plays now.
     pub fn toggle(&self) -> bool {
         self.paused.fetch_xor(true, Ordering::Relaxed)
@@ -342,13 +353,20 @@ fn gif_frames() -> Result<()> {
     };
     let handle = thread::spawn(move || stream(&play, false));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while rx.is_empty() && !rx.is_closed() && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(15));
+    // Five frames in the source; require playback past the loop boundary.
+    let mut frames = 0;
+    while frames < 6 && !rx.is_closed() && std::time::Instant::now() < deadline {
+        if let Ok(frame) = rx.try_recv() {
+            let preview = frame?;
+            assert_eq!((preview.width, preview.height), (80, 48));
+            frames += 1;
+        } else {
+            thread::sleep(Duration::from_millis(15));
+        }
     }
     rx.close();
     handle.join().unwrap()?;
-    let preview = rx.try_recv()??;
-    assert_eq!((preview.width, preview.height), (80, 48));
+    assert_eq!(frames, 6);
     Ok(())
 }
 
@@ -489,6 +507,7 @@ pub struct Viewer {
     film: gtk::Box,
     strip: gtk::ScrolledWindow,
     thumbs: RefCell<Vec<(gtk::Picture, gtk::Label, bool)>>,
+    film_first: Cell<usize>,
     /// The file moves, whether or not it has a timeline.
     moving: Cell<bool>,
     play: gtk::Button,
@@ -550,8 +569,15 @@ impl Viewer {
             return;
         }
         self.player.take();
+        let seed = seed.or_else(|| {
+            let slot = index.checked_sub(self.film_first.get())?;
+            self.thumbs.borrow().get(slot)?.0.paintable()
+        });
         self.index.set(index);
-        self.quality.set(0);
+        self.quality.set(
+            seed.as_ref()
+                .map_or(0, |p| p.intrinsic_width().max(p.intrinsic_height())),
+        );
         self.zoom.set(0.);
         self.original.set(0);
         self.resize();
@@ -585,6 +611,7 @@ impl Viewer {
             let first = index
                 .saturating_sub(count / 2)
                 .min(self.items.len().saturating_sub(count));
+            self.film_first.set(first);
             for i in first..(first + count).min(self.items.len()) {
                 let (overlay, picture) = thumb(78);
                 let label = gtk::Label::builder()
@@ -636,11 +663,11 @@ impl Viewer {
             film,
             neighbors,
             edge,
-            progressive: self.settings.progressive,
+            progressive: self.settings.progressive && self.quality.get() < 512,
         });
     }
 
-    fn update(&self, u: Update) {
+    fn update(self: &Rc<Self>, u: Update) {
         if u.generation != self.generation.get() {
             return;
         }
@@ -664,20 +691,28 @@ impl Viewer {
         match u.result {
             Ok(p) => {
                 let edge = p.width.max(p.height);
-                if edge < self.quality.get() {
+                if edge < self.quality.get() && self.original.get() > 0 {
                     return;
                 }
-                self.quality.set(edge);
-                self.original.set(edge.max(u.original));
+                if edge >= self.quality.get() {
+                    self.quality.set(edge);
+                    self.picture.set_paintable(Some(&texture(&p)));
+                }
+                self.original.set(self.quality.get().max(u.original));
                 self.playable(p.badge.is_some());
                 self.length
                     .set(p.badge.as_deref().and_then(seconds).unwrap_or(0.));
                 self.show_time(0., self.length.get());
-                self.picture.set_paintable(Some(&texture(&p)));
                 self.resize();
                 let limited = self.zoom.get() > 0. && self.original.get() > edge;
                 let text = match p.badge {
-                    Some(_) if !self.bar.is_visible() => "GIF   ·   Click to play".into(),
+                    Some(_) if !self.bar.is_visible() => {
+                        if gtk::Settings::default().unwrap().is_gtk_enable_animations() {
+                            self.toggle();
+                            return;
+                        }
+                        "GIF   ·   Click to play".into()
+                    }
                     Some(duration) => format!("{duration}   ·   Click to play"),
                     None if limited => {
                         format!("Showing {edge} px, full detail exceeds the viewer limit")
@@ -689,6 +724,9 @@ impl Viewer {
             Err(e) => {
                 (self.report)(&e.to_string());
                 let gone = !self.items[self.index.get()].path.is_file();
+                if !gone && self.original.get() > 0 {
+                    return;
+                }
                 self.lost_text.set_label(if gone {
                     "This file is missing. The next sync downloads it again if it is still a favorite."
                 } else {
@@ -711,7 +749,7 @@ impl Viewer {
         );
         self.level.set_value(heard as f64);
         if let Some(p) = self.player.borrow().as_ref() {
-            p.clock.volume.store(heard as u64, Ordering::Relaxed);
+            p.set_volume(heard);
         }
         let now = std::time::Instant::now();
         self.moved.set(now);
@@ -895,7 +933,7 @@ impl Viewer {
             self.source(self.index.get()).path,
             &self.picture,
             self.settings.hardware,
-            false,
+            !self.bar.is_visible(),
             edge_limit(self.settings.viewer_ram.max(32 << 20)).clamp(1, 2160),
             move |error| {
                 if let Some(v) = weak.upgrade() {
@@ -908,7 +946,7 @@ impl Viewer {
         );
         let (percent, muted) = self.volume.get();
         let heard = if muted { 0 } else { percent };
-        player.clock.volume.store(heard as u64, Ordering::Relaxed);
+        player.set_volume(heard);
         self.player.replace(Some(player));
     }
     /// Stop playback and decoding before the widget goes away.
@@ -1029,6 +1067,7 @@ pub fn show(
         film,
         strip,
         thumbs: Default::default(),
+        film_first: Cell::new(0),
         moving: Cell::new(false),
         play: play.clone(),
         big: big.clone(),
@@ -1154,6 +1193,7 @@ pub fn show(
         }
     });
     viewer.picture.add_controller(drag);
+    viewer.picture.set_paintable(seed.as_ref());
     // Wait for a real allocation before choosing decode and strip sizes.
     let weak = Rc::downgrade(&viewer);
     glib::idle_add_local_once(move || {
