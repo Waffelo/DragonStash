@@ -2,6 +2,7 @@
 <component type="desktop-application">
   <id>io.github.dragonstash.DragonStash</id>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
   <name>DragonStash</name>
   <summary>Keep and browse your favorites offline</summary>
   <developer id="io.github.dragonstash"><name>DragonStash</name></developer>
