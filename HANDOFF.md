@@ -5,7 +5,7 @@ Updated 2026-12-21. Branch `feat/m5-m6-compact-ui`, not merged or pushed.
 ## Start here
 
 - Latest build: `./build/dragonstash`. Branding is committed as `7193f66`; the remaining browser, help, preferences and Flatpak work is checkpointed with this handoff. Keep the user's design exports and `temporary/` source artwork out of implementation commits.
-- Current direction: plan an extension API for adding buttons, actions and other features. The user requested planning, not implementation.
+- Current direction: plan an extension API for adding buttons, actions and other features. See `docs/plugins.md`; the API and JavaScript runtime direction are proposals, not implemented or approved dependencies.
 - Waiting on the user, real e621: pool covers and sorting in Browse pools, then downloading a small pool and reading it in order (last M7 check).
 - Still open for M6: check whether the installed Flatpak is current before testing sandbox AVIF, keyring and file dialogs. Do not install anything. Main page, Flathub homepage and GitHub releases remain release tasks.
 - Full check used last session: `cargo fmt --check`, Clippy, unit tests, window test at 1× and `DRAGONSTASH_SCALE=2`, then `meson compile -C build`. Set `BLUEPRINT_COMPILER` for all of them, including Meson.

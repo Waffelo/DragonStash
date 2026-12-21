@@ -87,7 +87,7 @@ Treat budgets as ceilings, never preallocate them. Reduce them on low-memory sys
 - [ ] **M8 — Final release tasks.** Supplied mascot and branding are integrated. Project main page, Flathub homepage link and GitHub releases remain. Every mascot spot goes through `widgets::mascot`.
 
 Post-release:
-- [ ] **M9 — Extensions.** A plugin system for adding features. Decide on isolation, permissions and a stable interface before writing code.
+- [ ] **M9 — Extensions.** A plugin API for buttons, actions and other features. Draft contract and delivery stages: [Plugin API proposal](docs/plugins.md). Decide runtime, isolation and the first UI slots before writing code; implementation remains post-release unless explicitly reprioritized.
 
 ## Benchmark protocol
 
