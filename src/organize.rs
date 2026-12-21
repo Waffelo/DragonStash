@@ -419,11 +419,8 @@ mod tests {
             ("keep", &[c][..])
         );
         assert_eq!(
-            row.tags,
-            vec![
-                ("general".into(), "sky".into()),
-                ("personal".into(), "my_pick".into())
-            ]
+            row.tags.list(),
+            [("general", "sky"), ("personal", "my_pick")]
         );
         assert_eq!(db.searches().await?[0].query, "tag:my_pick");
         db.tag(&[id], "my pick", false).await?;
@@ -432,7 +429,7 @@ mod tests {
         db.remove_collection(c).await?;
         let row = &db.list().await?[0];
         assert!(!row.starred && row.note.is_empty() && row.collections.is_empty());
-        assert_eq!(row.tags.len(), 1);
+        assert_eq!(row.tags.list().len(), 1);
         assert!(db.tag(&[id], "-x", true).await.is_err());
         Ok(())
     }

@@ -4,7 +4,7 @@ Updated 2026-12-21. Branch `feat/m5-m6-compact-ui`, not merged or pushed.
 
 ## Start here
 
-- Latest build: `./build/dragonstash`. Branding is committed as `7193f66`; the remaining browser, help, preferences and Flatpak work is checkpointed with this handoff. Keep the user's design exports and `temporary/` source artwork out of implementation commits.
+- Latest build: `./build/dragonstash`, now a release build (`meson configure build -Dbuildtype=release`). Branding is committed as `7193f66`; the remaining browser, help, preferences and Flatpak work is checkpointed with this handoff. Keep the user's design exports and `temporary/` source artwork out of implementation commits.
 - Current direction: plugin support is deferred at the user's request. Keep `docs/plugins.md` as a draft for possible future use; resume only if requested. Focus remains on the existing release checks.
 - Waiting on the user, real e621: pool covers and sorting in Browse pools, then downloading a small pool and reading it in order (last M7 check).
 - Still open for M6: check whether the installed Flatpak is current before testing sandbox AVIF, keyring and file dialogs. Do not install anything. Main page, Flathub homepage and GitHub releases remain release tasks.
@@ -57,5 +57,5 @@ See `docs/branding.md`. `design/ASTRA.md` is historical.
 - No previews for stills over 128 MP or 128 MiB, or videos over 16 MP.
 - Transfers run one at a time. e621 downloads resume when the server confirms the byte range, offline-folder copies restart.
 - Schedules run only while the app is open.
-- All item metadata stays in memory, about 340 MiB at 100k files.
+- All item metadata stays in memory. The app uses about 175 MiB at 100k files with 40 tags each.
 - The Downloads list shows the first 200 rows.

@@ -112,13 +112,16 @@ impl Explorer {
                 Some(f),
             ),
             Ok(Some(f)) => {
-                let sort = |tags: &[(String, String)]| {
-                    let mut tags: Vec<_> =
-                        tags.iter().filter(|t| t.0 != "personal").cloned().collect();
-                    tags.sort();
-                    tags
-                };
-                if sort(&f.tags) == sort(&row.tags) {
+                let mut library = row.tags.list();
+                library.retain(|t| t.0 != "personal");
+                let mut inside: Vec<_> = f
+                    .tags
+                    .iter()
+                    .map(|(group, name)| (group.as_str(), name.as_str()))
+                    .filter(|t| t.0 != "personal")
+                    .collect();
+                inside.sort_unstable();
+                if inside == library {
                     (
                         "The tags in this file match your library.".into(),
                         "good",

@@ -238,10 +238,7 @@ impl Explorer {
     fn blurred(&self, row: &Item) -> bool {
         match self.settings.borrow().blur {
             0 => false,
-            1 => row
-                .post
-                .as_ref()
-                .is_some_and(|p| p.rating.as_deref() != Some("s")),
+            1 => row.post.as_ref().is_some_and(|p| p.rating != Some("s")),
             _ => true,
         }
     }

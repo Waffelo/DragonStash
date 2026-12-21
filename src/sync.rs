@@ -1257,7 +1257,7 @@ mod tests {
         fs::write(p.root.join("one.png"), vec![42u8; 160000])?;
         db.transfer(&p, &opts, &stop, |_| {}).await?;
         assert!(target.exists());
-        assert_eq!(db.list().await?[0].tags.len(), 2);
+        assert_eq!(db.list().await?[0].tags.list().len(), 2);
         p.data.posts[0]
             .tags
             .insert("general".into(), vec!["Changed Tag".into()]);
@@ -1265,7 +1265,8 @@ mod tests {
         assert!(
             db.list().await?[0]
                 .tags
-                .contains(&("general".into(), "changed_tag".into()))
+                .list()
+                .contains(&("general", "changed_tag"))
         );
         assert_eq!(fs::read(&target)?, vec![42u8; 160000]);
         fs::remove_file(&target)?;
@@ -1457,8 +1458,8 @@ mod tests {
         assert_eq!(db.known("test").await?, HashSet::from([6]));
         let item = &db.list().await?[0];
         assert!(!item.missing && item.note == "note");
-        assert!(item.tags.contains(&("general".into(), "new".into())));
-        assert!(item.tags.contains(&("personal".into(), "mine".into())));
+        assert!(item.tags.list().contains(&("general", "new")));
+        assert!(item.tags.list().contains(&("personal", "mine")));
         Ok(())
     }
 
@@ -1595,7 +1596,7 @@ mod tests {
             0
         );
         assert_eq!(progress.into_inner(), [(0, 1), (1, 1)]);
-        assert!(tags.len() == 2 && db.list().await?[0].tags == tags);
+        assert!(tags.list().len() == 2 && db.list().await?[0].tags == tags);
         let text = String::from_utf8_lossy(&fs::read(&target)?).into_owned();
         assert!(text.contains("<dragonstash:Program>DragonStash<"));
         assert!(text.contains("<rdf:li>sky</rdf:li>"));
@@ -1636,7 +1637,7 @@ mod tests {
             assert_eq!(found.program.as_deref(), Some("DragonStash"));
             assert_eq!(found.tags, [("general".to_owned(), "mine".to_owned())]);
             assert_eq!(found.keywords, ["mine"]);
-            assert_eq!(find().await?.tags, found.tags);
+            assert_eq!(find().await?.tags, found.tags.iter().cloned().collect());
         }
         // Damage is still noticed.
         let mut bytes = fs::read(&target)?;

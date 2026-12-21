@@ -871,22 +871,28 @@ fn large_library() {
             .connect()
             .await
             .unwrap();
-        // Twelve deterministic tags per file out of two thousand.
+        // Forty deterministic tags per file out of two thousand, and a post for each.
         for sql in [
             "WITH n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?1)
              INSERT INTO media(id,path,sha256,added) SELECT i+1,printf('m/%06d.png',i),randomblob(32),1 FROM n",
             "WITH n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<2000 AND ?1>0)
              INSERT INTO tags(id,category,name) SELECT i+1,'general',printf('tag_%04d',i) FROM n",
-            "WITH k(j) AS (SELECT 0 UNION ALL SELECT j+1 FROM k WHERE j<11 AND ?1>0)
+            "WITH k(j) AS (SELECT 0 UNION ALL SELECT j+1 FROM k WHERE j<39 AND ?1>0)
              INSERT OR IGNORE INTO media_tags SELECT id,(id*(j*37+1)+j*j*101)%2000+1 FROM media,k",
+            "INSERT INTO sync_runs(id,account,status) SELECT 1,'e621:bench','done' WHERE ?1>0",
+            "INSERT INTO favorites(account,post_id,record,last_seen)
+             SELECT 'e621:bench',id,json_object('id',id,'rating','s','score',id%500,'text',hex(zeroblob(500))),1
+             FROM media WHERE id<=?1",
+            "INSERT INTO transfers(account,post_id,variant,filename,size,digest,status,local_hash)
+             SELECT 'e621:bench',id,'original',path,1,hex(sha256),'done',sha256 FROM media WHERE id<=?1",
         ] {
             sqlx::query(sql).bind(count).execute(&mut db).await.unwrap();
         }
         db.close().await.unwrap();
     });
-    let memory = || {
+    let memory = |field: &str| {
         let text = std::fs::read_to_string("/proc/self/status").unwrap();
-        let line = text.lines().find(|l| l.starts_with("VmRSS")).unwrap();
+        let line = text.lines().find(|l| l.starts_with(field)).unwrap();
         line.split_whitespace()
             .nth(1)
             .unwrap()
@@ -904,6 +910,7 @@ fn large_library() {
             .collect();
         rest[11].parse::<u64>().unwrap() + rest[12].parse::<u64>().unwrap()
     };
+    drop(rt);
     let start = Instant::now();
     let s = show(None);
     s.load(root, vec![]);
@@ -926,6 +933,7 @@ fn large_library() {
     }
     let loaded = start.elapsed();
     pump(800, || false);
+    let settled = (memory("VmRSS"), memory("RssAnon"), memory("VmHWM"));
     let mut queries = vec![];
     for text in ["tag:tag_0042", "tag:tag_0042 -tag:tag_0100", "m/0000", ""] {
         // Median of seven, alternating with the full list like real typing.
@@ -990,6 +998,18 @@ fn large_library() {
         ctx.iteration(true);
     }
     let used = (cpu() - before) as f64 / 4.;
+    let after = (memory("VmRSS"), memory("RssAnon"), memory("VmHWM"));
+    let at_open = Instant::now();
+    s.open_viewer(0);
+    let opened = at_open.elapsed();
+    s.close_viewer();
+    let at_refresh = Instant::now();
+    s.refresh();
+    while s.working.get() {
+        ctx.iteration(true);
+    }
+    let refreshed = at_refresh.elapsed();
+    pump(800, || false);
     println!(
         "files {count}\nfirst preview {:?}\nloaded {loaded:?}\nqueries {queries:#?}\nsort {sorted:?}",
         first.unwrap_or_default()
@@ -1001,7 +1021,11 @@ fn large_library() {
         at(0.95),
         at(1.)
     );
-    println!("idle cpu {used:.1}%\nmemory {} MiB", memory());
+    println!("idle cpu {used:.1}%\nviewer opens {opened:?}\nrefresh {refreshed:?}");
+    let last = (memory("VmRSS"), memory("RssAnon"), memory("VmHWM"));
+    println!(
+        "MiB (resident, private, peak): loaded {settled:?} scrolled {after:?} refreshed {last:?}"
+    );
     s.get::<adw::ApplicationWindow>("window").close();
 }
 

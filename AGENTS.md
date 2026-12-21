@@ -29,6 +29,7 @@ DRAGONSTASH_BENCH=100000 tools/headless.sh cargo test --release --locked large_l
 - `main.rs` window and loading, `sidebar.rs`, `inspector.rs`, `grid.rs`, `viewer.rs`, `syncing.rs` (Downloads, Sync & accounts), `preferences.rs` (settings, theme, page), `widgets.rs` (icons, shared controls).
 - `online.rs` e621 pages. `metadata.rs` clipboard and the file metadata window.
 - `live.rs` rows added or changed while the library is open. `setup.rs` first steps for an empty stash. `embed.rs` tags as XMP in image files.
+- `tags.rs` shared tag names (`Item::tags` holds numbers). `memory.rs` allocator limits.
 - `scheduler.rs`, `cache.rs`, `media.rs` preview pipeline. Add schema changes as a new file in `migrations/`.
 
 ## Rules

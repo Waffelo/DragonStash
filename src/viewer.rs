@@ -502,10 +502,22 @@ fn worker(jobs: Receiver<Request>, updates: Sender<Update>, budget: usize) {
 }
 
 /// The list as it was when the viewer opened.
-pub struct Entry {
-    pub id: i64,
-    pub revision: Revision,
-    pub path: PathBuf,
+/// Shares the library's rows, since copying every path would take long.
+pub struct Files {
+    pub root: PathBuf,
+    pub rows: Vec<glib::Object>,
+}
+impl Files {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn at(&self, i: usize) -> Source {
+        crate::peek(&self.rows[i], |row| Source {
+            id: row.id,
+            revision: row.revision,
+            path: self.root.join(&row.path),
+        })
+    }
 }
 
 /// Receives the loudness in percent and whether it is muted.
@@ -541,7 +553,7 @@ pub struct Viewer {
     length: Cell<f64>,
     moved: Cell<std::time::Instant>,
     player: RefCell<Option<Hover>>,
-    items: Vec<Entry>,
+    items: Files,
     pub index: Cell<usize>,
     generation: Cell<u64>,
     zoom: Cell<f64>,
@@ -556,12 +568,7 @@ pub struct Viewer {
 
 impl Viewer {
     fn source(&self, i: usize) -> Source {
-        let e = &self.items[i];
-        Source {
-            id: e.id,
-            path: e.path.clone(),
-            revision: e.revision,
-        }
+        self.items.at(i)
     }
     pub fn len(&self) -> usize {
         self.items.len()
@@ -593,7 +600,7 @@ impl Viewer {
         self.resize();
         self.picture.set_paintable(seed.as_ref());
         (self.report)("Loading…");
-        (self.select)(index, self.items[index].id);
+        (self.select)(index, self.items.at(index).id);
         self.playable(false);
         self.lost.set_visible(false);
         self.length.set(0.);
@@ -623,6 +630,7 @@ impl Viewer {
                 .min(self.items.len().saturating_sub(count));
             self.film_first.set(first);
             for i in first..(first + count).min(self.items.len()) {
+                let source = self.source(i);
                 let (overlay, picture) = thumb(78);
                 let label = gtk::Label::builder()
                     .halign(gtk::Align::End)
@@ -634,7 +642,7 @@ impl Viewer {
                 let b = gtk::Button::builder()
                     .child(&overlay)
                     .tooltip_text(
-                        self.items[i]
+                        source
                             .path
                             .file_name()
                             .unwrap_or_default()
@@ -651,9 +659,9 @@ impl Viewer {
                     }
                 });
                 self.film.append(&b);
-                let gif = library::kind(&self.items[i].path) == library::Kind::Gif;
+                let gif = library::kind(&source.path) == library::Kind::Gif;
                 self.thumbs.borrow_mut().push((picture, label, gif));
-                film.push(self.source(i));
+                film.push(source);
             }
         }
         let neighbors = (1..=self.settings.neighbors)
@@ -733,7 +741,7 @@ impl Viewer {
             }
             Err(e) => {
                 (self.report)(&e.to_string());
-                let gone = !self.items[self.index.get()].path.is_file();
+                let gone = !self.source(self.index.get()).path.is_file();
                 if !gone && self.original.get() > 0 {
                     return;
                 }
@@ -845,7 +853,7 @@ impl Viewer {
     }
     fn playable(&self, on: bool) {
         // A GIF only loops, so it has no timeline and no sound.
-        let film = library::kind(&self.items[self.index.get()].path) == library::Kind::Video;
+        let film = library::kind(&self.source(self.index.get()).path) == library::Kind::Video;
         self.moving.set(on);
         self.bar.set_visible(on && film);
         self.show_playing(false);
@@ -1004,7 +1012,7 @@ pub(super) fn transport() -> Transport {
 }
 
 pub fn show(
-    items: Vec<Entry>,
+    items: Files,
     index: usize,
     seed: Option<gdk::Paintable>,
     settings: Settings,

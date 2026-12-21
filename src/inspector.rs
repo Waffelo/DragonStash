@@ -392,7 +392,7 @@ impl Explorer {
         if objects.is_empty() {
             return;
         }
-        let ids: Vec<_> = objects.iter().map(|o| item(o).id).collect();
+        let ids: Vec<_> = objects.iter().map(item_id).collect();
         let s = self.clone();
         glib::spawn_future_local(async move {
             match engine::with(root, async move |db| op(db, &ids).await).await {
@@ -422,17 +422,12 @@ impl Explorer {
         let Some(name) = library::organize::clean_tag(text) else {
             return self.notice("Use a tag without line breaks or a leading minus");
         };
-        let tag = ("personal".to_owned(), name.clone());
+        let tag = name.clone();
         self.edit(
             async move |db, ids| db.tag(ids, &name, on).await,
             move |s, row| {
-                let had = row.tags.contains(&tag);
-                if on && !had {
-                    row.tags.push(tag.clone());
-                    s.search.adjust(&tag.1, 1);
-                } else if !on && had {
-                    row.tags.retain(|t| *t != tag);
-                    s.search.adjust(&tag.1, -1);
+                if row.tags.set("personal", &tag, on) {
+                    s.search.adjust(&tag, if on { 1 } else { -1 });
                 }
             },
         );

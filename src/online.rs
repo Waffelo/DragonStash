@@ -1190,6 +1190,17 @@ impl Explorer {
         }
         glib::user_cache_dir().join("dragonstash/online")
     }
+    /// Free decoded pictures while e621 is not shown. Tiles keep their own, and
+    /// previews and samples come back from disk. Without a disk cache they would
+    /// have to be downloaded again, so they stay.
+    pub fn free_online(&self) {
+        if !self.settings.borrow().disk_cache {
+            return;
+        }
+        self.site.textures.take();
+        // Let the open post let go of its picture first.
+        glib::timeout_add_local_once(Duration::from_secs(1), memory::trim);
+    }
     /// Forget every stored picture from e621.
     pub fn clear_online(&self) {
         self.site.textures.take();

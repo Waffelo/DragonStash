@@ -25,12 +25,6 @@ impl Live {
 /// Place of a row in one of the model's pages, and what to put there.
 type Edit = (gio::ListStore, u32, Option<glib::Object>);
 
-fn same(a: &glib::Object, b: &glib::Object) -> bool {
-    let row = |o: &glib::Object| o.clone().downcast::<glib::BoxedAnyObject>().unwrap();
-    let (a, b) = (row(a), row(b));
-    *a.borrow::<Item>() == *b.borrow::<Item>()
-}
-
 impl Explorer {
     fn at_top(&self) -> bool {
         self.get::<gtk::ScrolledWindow>("gallery")
@@ -67,11 +61,12 @@ impl Explorer {
                 let mut after = 0;
                 let mut lost = vec![];
                 for o in s.all().chain(s.live.held.borrow().iter().cloned()) {
-                    let row = item(&o);
-                    after = after.max(row.id);
-                    if row.missing && lost.len() < 500 {
-                        lost.push((row.id, root.join(&row.path)));
-                    }
+                    peek(&o, |row| {
+                        after = after.max(row.id);
+                        if row.missing && lost.len() < 500 {
+                            lost.push((row.id, root.join(&row.path)));
+                        }
+                    });
                 }
                 let found = engine::with(root.clone(), async move |db| {
                     let mut back = vec![];
@@ -99,7 +94,7 @@ impl Explorer {
                     let mut back: HashMap<_, _> =
                         back.into_iter().map(|r| (r.id, object(r))).collect();
                     if !back.is_empty() {
-                        s.edit_rows(|id, _| back.remove(&id).map(Some));
+                        s.edit_rows(|id| back.remove(&id).map(Some));
                         s.recount();
                     }
                     s.absorb(new.into_iter().map(object).collect());
@@ -112,14 +107,11 @@ impl Explorer {
 
     /// Change rows where they are. `change` returns None to leave a row alone
     /// and Some(None) to remove it.
-    fn edit_rows(
-        &self,
-        mut change: impl FnMut(i64, &glib::Object) -> Option<Option<glib::Object>>,
-    ) {
+    fn edit_rows(&self, mut change: impl FnMut(i64) -> Option<Option<glib::Object>>) {
         let mut edits: Vec<Edit> = vec![];
         for store in self.stores() {
             for (i, o) in store.iter::<glib::Object>().flatten().enumerate() {
-                if let Some(new) = change(item_id(&o), &o) {
+                if let Some(new) = change(item_id(&o)) {
                     edits.push((store.clone(), i as u32, new));
                 }
             }
@@ -165,19 +157,13 @@ impl Explorer {
         glib::idle_add_local_once(move || adj.set_value(top));
     }
 
-    /// Match the model to a complete read of the library.
-    pub fn replace_rows(&self, fresh: &[gio::ListStore]) {
+    /// Finish a complete read of the library. `gone` are the rows that changed
+    /// or no longer exist, `fresh` the ones that changed or are new.
+    pub fn replace_rows(&self, gone: HashSet<i64>, fresh: Vec<glib::Object>) {
         self.save_note();
         self.live.held.borrow_mut().clear();
-        let mut rows: HashMap<_, _> = fresh
-            .iter()
-            .flat_map(|page| page.iter::<glib::Object>().flatten().collect::<Vec<_>>())
-            .map(|o| (item_id(&o), o))
-            .collect();
-        self.edit_rows(|id, old| match rows.remove(&id) {
-            Some(new) if same(old, &new) => None,
-            new => Some(new),
-        });
+        let mut rows: HashMap<_, _> = fresh.into_iter().map(|o| (item_id(&o), o)).collect();
+        self.edit_rows(|id| gone.contains(&id).then(|| rows.remove(&id)));
         let mut new: Vec<_> = rows.into_values().collect();
         new.sort_by_key(item_id);
         self.absorb(new);

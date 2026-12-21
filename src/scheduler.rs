@@ -232,7 +232,16 @@ fn worker(
             }
             Ok(p)
         })();
-        let usage = cache.lock().unwrap().usage();
+        let usage = {
+            let mut c = cache.lock().unwrap();
+            if result.is_ok() {
+                // Requests for a smaller size use the sharper picture above.
+                for lower in [96, 256].into_iter().filter(|&s| s < size) {
+                    c.release(&format!("v2-auto-orient-{:?}-{lower}", job.source));
+                }
+            }
+            c.usage()
+        };
         let mut q = shared.queue.lock().unwrap();
         q.usage = usage;
         q.active.remove(&job);

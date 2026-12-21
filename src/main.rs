@@ -7,6 +7,7 @@ mod inspector;
 mod library;
 mod live;
 mod media;
+mod memory;
 mod metadata;
 mod online;
 mod preferences;
@@ -15,6 +16,7 @@ mod search;
 mod setup;
 mod sidebar;
 mod syncing;
+mod tags;
 mod viewer;
 mod widgets;
 use adw::prelude::*;
@@ -87,11 +89,12 @@ fn item(o: &glib::Object) -> Item {
         .borrow::<Item>()
         .clone()
 }
+/// Read a row in place. Cheaper than a copy when looking at many of them.
+fn peek<T>(o: &glib::Object, f: impl FnOnce(&Item) -> T) -> T {
+    f(&o.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow())
+}
 fn item_id(o: &glib::Object) -> i64 {
-    o.downcast_ref::<glib::BoxedAnyObject>()
-        .unwrap()
-        .borrow::<Item>()
-        .id
+    peek(o, |row| row.id)
 }
 enum Event {
     Start,
@@ -186,6 +189,9 @@ impl Explorer {
         self.say("Reading stash…");
         let (tx, rx) = async_channel::bounded(3);
         let path = root.clone();
+        // Read in the order shown by default, so the first page is the one on
+        // screen and later rows only join at the end.
+        let oldest = self.settings.borrow().sort == 1;
         std::thread::spawn(move || {
             let run = || -> anyhow::Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -199,12 +205,22 @@ impl Explorer {
                     runtime.block_on(db.import(files))
                 };
                 let mut index = search::Index::default();
-                let mut after = 0;
+                let mut from = if oldest { 0 } else { i64::MAX };
+                // A small page shows pictures at once. Each later one costs a
+                // pass over the rows already there, so those are larger.
+                let mut limit = 256;
                 tx.send_blocking(Event::Start)?;
                 loop {
-                    let page = runtime.block_on(db.page(after, 256))?;
+                    let page = runtime.block_on(async {
+                        if oldest {
+                            db.page(from, limit).await
+                        } else {
+                            db.newest(from, limit).await
+                        }
+                    })?;
                     let Some(last) = page.last() else { break };
-                    after = last.id;
+                    from = last.id;
+                    limit = 2048;
                     index.add(&page);
                     tx.send_blocking(Event::Page(page))?;
                 }
@@ -218,6 +234,8 @@ impl Explorer {
         glib::spawn_future_local(async move {
             // Keep the current rows in place until a refresh is complete.
             let mut fresh = vec![];
+            // Rows that a refresh has not found unchanged yet.
+            let mut old = std::collections::HashMap::new();
             let mut opened = false;
             while let Ok(event) = rx.recv().await {
                 match event {
@@ -233,19 +251,25 @@ impl Explorer {
                             s.search.set_query("");
                             s.go(Page::Library(View::All));
                             s.filter();
+                        } else {
+                            old = s.all().map(|o| (item_id(&o), o)).collect();
                         }
                     }
                     Event::Page(rows) => {
-                        let page = gio::ListStore::new::<glib::BoxedAnyObject>();
-                        page.extend_from_slice(
-                            &rows
-                                .into_iter()
-                                .map(glib::BoxedAnyObject::new)
-                                .collect::<Vec<_>>(),
-                        );
+                        let object = |r| glib::BoxedAnyObject::new(r).upcast::<glib::Object>();
                         if again {
-                            fresh.push(page);
+                            for row in rows {
+                                if old.get(&row.id).is_some_and(|o| peek(o, |o| *o == row)) {
+                                    old.remove(&row.id);
+                                } else {
+                                    fresh.push(object(row));
+                                }
+                            }
                         } else {
+                            let page = gio::ListStore::new::<glib::BoxedAnyObject>();
+                            page.extend_from_slice(
+                                &rows.into_iter().map(object).collect::<Vec<_>>(),
+                            );
                             s.pages.append(&page);
                             s.say(&format!("Reading stash…   {}", s.model.n_items()));
                         }
@@ -255,14 +279,15 @@ impl Explorer {
                         s.search.set_index(index);
                         s.groups.replace(groups);
                         if again {
-                            s.replace_rows(&fresh);
+                            let gone = std::mem::take(&mut old).into_keys().collect();
+                            s.replace_rows(gone, std::mem::take(&mut fresh));
                         }
                         s.build_nav();
                         s.select_first();
                         s.visibility();
                         s.inspect();
-                        if !again && s.filtered.n_items() > 0 {
-                            // Rows arrive oldest first and are shown newest first.
+                        if !again && s.filtered.n_items() > 0 && s.settings.borrow().sort > 1 {
+                            // Rows did not arrive in this order.
                             s.get::<gtk::GridView>("grid").scroll_to(
                                 0,
                                 gtk::ListScrollFlags::NONE,
@@ -298,6 +323,7 @@ impl Explorer {
             }
             s.show_status();
             s.schedule();
+            memory::trim();
         });
     }
     fn refresh(&self) {
@@ -669,18 +695,10 @@ impl Explorer {
         self.save_note();
         self.selection.select_item(at, true);
         let root = self.root.borrow().clone().unwrap_or_default();
-        let items = (0..self.filtered.n_items())
+        let rows = (0..self.filtered.n_items())
             .filter_map(|i| self.filtered.item(i))
-            .map(|o| {
-                let row = o.downcast_ref::<glib::BoxedAnyObject>().unwrap();
-                let row = row.borrow::<Item>();
-                viewer::Entry {
-                    id: row.id,
-                    revision: row.revision,
-                    path: root.join(&row.path),
-                }
-            })
             .collect();
+        let items = viewer::Files { root, rows };
         self.pool.submit(vec![]);
         let seed = self.inspector.picture.paintable();
         let (a, b) = (self.clone(), self.clone());
@@ -749,6 +767,8 @@ impl Explorer {
         }
         self.release_at_top();
         self.schedule();
+        // The decoder still has to finish and drop its pictures.
+        glib::timeout_add_local_once(Duration::from_secs(1), memory::trim);
     }
 
     fn choose_stash(&self) {
@@ -1261,6 +1281,7 @@ fn main() -> glib::ExitCode {
 }
 
 fn show(app: Option<&adw::Application>) -> Explorer {
+    memory::tune();
     branding_resources();
     gtk::IconTheme::for_display(&gdk::Display::default().unwrap())
         .add_resource_path("/io/github/dragonstash/DragonStash/icons");

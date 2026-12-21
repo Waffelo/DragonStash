@@ -36,7 +36,7 @@ The first argument names the stash directory. Remaining arguments are images to 
 Set BLUEPRINT_COMPILER to the compiler executable if it is outside PATH.
 
 ```sh
-meson setup build
+meson setup build --buildtype=release
 meson compile -C build
 meson test -C build --print-errorlogs
 cargo fmt --check

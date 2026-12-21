@@ -18,42 +18,64 @@ const MAX_SIDE: i32 = 1024;
 const MAX_FILE: u64 = 5 * 1024 * 1024;
 const RESERVE: u64 = 64 * 1024 * 1024;
 
+/// SHA-256 of the full description. Kept as bytes, since the disk index can
+/// hold several hundred thousand of them.
+type Key = [u8; 32];
+fn hex(key: &Key) -> String {
+    use std::fmt::Write;
+    key.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+/// Reads only the exact names that `hex` writes.
+fn unhex(text: &str) -> Option<Key> {
+    let mut key = [0; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    for (byte, pair) in key.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    (hex(&key) == text).then_some(key)
+}
+
 #[derive(Default)]
 struct Lru<T> {
-    entries: HashMap<String, (u64, u64, T)>,
-    order: BTreeMap<u64, String>,
+    entries: HashMap<Key, (u64, u64, T)>,
+    order: BTreeMap<u64, Key>,
     clock: u64,
     size: u64,
 }
 
 impl<T> Lru<T> {
-    fn insert(&mut self, key: String, size: u64, value: T) {
+    fn insert(&mut self, key: Key, size: u64, value: T) {
         self.remove(&key);
         self.clock += 1;
         self.size += size;
-        self.order.insert(self.clock, key.clone());
+        self.order.insert(self.clock, key);
         self.entries.insert(key, (self.clock, size, value));
     }
 
-    fn get(&mut self, key: &str) -> Option<&T> {
+    fn get(&mut self, key: &Key) -> Option<&T> {
         let (stamp, _, value) = self.entries.get_mut(key)?;
         self.order.remove(stamp);
         self.clock += 1;
         *stamp = self.clock;
-        self.order.insert(*stamp, key.to_owned());
+        self.order.insert(*stamp, *key);
         Some(value)
     }
 
-    fn remove(&mut self, key: &str) {
+    fn remove(&mut self, key: &Key) {
         if let Some((stamp, size, _)) = self.entries.remove(key) {
             self.size -= size;
             self.order.remove(&stamp);
         }
     }
 
-    fn trim(&mut self, limit: u64, mut evict: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    fn trim(&mut self, limit: u64, mut evict: impl FnMut(&Key) -> Result<()>) -> Result<()> {
         while self.size > limit {
-            let key = self.order.first_key_value().unwrap().1.clone();
+            let key = *self.order.first_key_value().unwrap().1;
             evict(&key)?;
             self.remove(&key);
         }
@@ -89,15 +111,13 @@ impl Disk {
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".dswp")) else {
+            let name = name.to_str().and_then(|n| n.strip_suffix(".dswp"));
+            let Some(key) = name.and_then(unhex) else {
                 continue;
             };
-            if key.len() == 64
-                && key.bytes().all(|b| b.is_ascii_hexdigit())
-                && entry.file_type()?.is_file()
-            {
+            if entry.file_type()?.is_file() {
                 let meta = entry.metadata()?;
-                files.push((meta.modified()?, key.to_owned(), meta.len().max(1)));
+                files.push((meta.modified()?, key, meta.len().max(1)));
             }
         }
         files.sort_unstable();
@@ -116,9 +136,10 @@ impl Disk {
         self.index.trim(cap, |key| unlink(&self.root, key))
     }
 
-    fn read(&mut self, key: &str) -> Option<Preview> {
+    fn read(&mut self, key: &Key) -> Option<Preview> {
         self.index.get(key)?;
-        let path = self.root.join(format!("{key}.dswp"));
+        let name = hex(key);
+        let path = self.root.join(format!("{name}.dswp"));
         let read = || -> Option<Preview> {
             let file = File::from(
                 open(
@@ -134,7 +155,7 @@ impl Disk {
             }
             let mut data = Vec::new();
             (&file).take(MAX_FILE).read_to_end(&mut data).ok()?;
-            let preview = decode(key, &data)?;
+            let preview = decode(&name, &data)?;
             let _ = file.set_modified(SystemTime::now());
             Some(preview)
         };
@@ -145,11 +166,11 @@ impl Disk {
         result
     }
 
-    fn write(&mut self, key: String, preview: &Preview, cap: u64) -> Result<()> {
+    fn write(&mut self, key: Key, preview: &Preview, cap: u64) -> Result<()> {
         if self.index.get(&key).is_some() {
             return Ok(());
         }
-        let Some(data) = encode(&key, preview) else {
+        let Some(data) = encode(&hex(&key), preview) else {
             return Ok(());
         };
         let size = data.len() as u64;
@@ -164,14 +185,14 @@ impl Disk {
         self.trim(cap - size)?;
         let mut temp = NamedTempFile::new_in(&self.root)?;
         temp.write_all(&data)?;
-        temp.persist(self.root.join(format!("{key}.dswp")))?;
+        temp.persist(self.root.join(format!("{}.dswp", hex(&key))))?;
         self.index.insert(key, size, ());
         Ok(())
     }
 }
 
-fn unlink(root: &Path, key: &str) -> Result<()> {
-    match fs::remove_file(root.join(format!("{key}.dswp"))) {
+fn unlink(root: &Path, key: &Key) -> Result<()> {
+    match fs::remove_file(root.join(format!("{}.dswp", hex(key)))) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
     }
@@ -234,7 +255,7 @@ impl Cache {
     }
 
     pub fn get(&mut self, key: &str) -> Option<Preview> {
-        let key = format!("{:x}", Sha256::digest(key.as_bytes()));
+        let key: Key = Sha256::digest(key.as_bytes()).into();
         if let Some(p) = self.ram.get(&key) {
             if let Some(storage) = &mut self.disk {
                 storage.index.get(&key);
@@ -250,8 +271,8 @@ impl Cache {
     }
 
     pub fn put(&mut self, key: &str, p: &Preview) {
-        let key = format!("{:x}", Sha256::digest(key.as_bytes()));
-        self.remember(key.clone(), p);
+        let key: Key = Sha256::digest(key.as_bytes()).into();
+        self.remember(key, p);
         if self.disk_cap > 0
             && let Some(storage) = &mut self.disk
         {
@@ -259,7 +280,12 @@ impl Cache {
         }
     }
 
-    fn remember(&mut self, key: String, p: &Preview) {
+    /// Free the copy in memory. The one on disk stays.
+    pub fn release(&mut self, key: &str) {
+        self.ram.remove(&Sha256::digest(key.as_bytes()).into());
+    }
+
+    fn remember(&mut self, key: Key, p: &Preview) {
         let size = p.bytes.len();
         if size > 0 && size <= self.ram_cap {
             self.ram.insert(key, size as u64, p.clone());
@@ -439,6 +465,9 @@ mod tests {
         cache.put("c", &sample());
         assert!(cache.get("b").is_none());
         assert_eq!(cache.usage(), (32, 0));
+        cache.release("a");
+        assert!(cache.get("a").is_none() && cache.get("c").is_some());
+        assert_eq!(cache.usage(), (16, 0));
         cache.resize(4, 0);
         cache.put("too big", &sample());
         assert_eq!(cache.usage(), (0, 0));

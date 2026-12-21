@@ -107,6 +107,12 @@ Measure p50/p95 preview and sharpening latency, frame times, dropped frames, cac
 
 ## Progress
 
+### 2026-12-21 — Memory and speed
+
+- Tag names are stored once, refreshes replace only changed rows, tiles share one mascot picture, and freed memory returns to the system. Leaving Browse frees e621 pictures.
+- Benchmark now has 40 tags and a post per file. Release build, 100k files, before and after: loaded 779 to 175 MiB, refreshed 1447 to 231 MiB, load 9.2 to 2.6 s, first preview 0.52 to 0.21 s, tag query median 422 to 75 ms. Frames p95 16.7 ms.
+- Formatting, Clippy, 61 unit tests and the hidden 1× window test passed. 2× was not run.
+
 ### 2026-12-21 — Supplied branding and implementation checkpoint
 
 - Integrated desktop/titlebar icons and state illustrations. The full logo heads README and About; About opens at the image. Removed the duplicate titlebar icon.

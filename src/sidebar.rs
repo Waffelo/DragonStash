@@ -523,7 +523,11 @@ impl Explorer {
         if !matches!(page, Page::Online(_)) {
             self.close_post();
         }
-        let changed = self.page.replace(page) != page;
+        let before = self.page.replace(page);
+        let changed = before != page;
+        if matches!(before, Page::Online(_)) && !matches!(page, Page::Online(_)) {
+            self.free_online();
+        }
         self.mark_nav();
         let sections = self.get::<gtk::Stack>("sections");
         let names = match page {

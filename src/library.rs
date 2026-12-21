@@ -5,6 +5,7 @@ pub mod organize;
 #[path = "sync.rs"]
 pub mod sync;
 // Local library. File work is sequential per import and never runs on GTK.
+use crate::tags::{self, Tags};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -12,10 +13,12 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use std::{
+    collections::HashMap,
     env,
     fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
@@ -23,11 +26,11 @@ use tokio::task::spawn_blocking;
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Provider details linked to verified local bytes.
-#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PostInfo {
     pub id: i64,
-    pub account: String,
-    pub rating: Option<String>,
+    pub account: &'static str,
+    pub rating: Option<&'static str>,
     pub score: Option<i64>,
     /// SQLite booleans arrive as integers.
     pub active: i64,
@@ -54,8 +57,8 @@ pub struct Item {
     pub path: PathBuf,
     pub missing: bool,
     pub revision: Revision,
-    /// Provider categories followed by the separate `personal` group.
-    pub tags: Vec<(String, String)>,
+    /// Provider categories and the separate `personal` group.
+    pub tags: Tags,
     pub size: u64,
     pub added: i64,
     pub starred: bool,
@@ -82,6 +85,27 @@ pub fn revision(path: &Path) -> Option<Revision> {
     let m = path.metadata().ok()?;
     Some(Revision(m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
+/// Same answer as `revision`, with the size. Checks each folder for links only
+/// once per page, which saves many calls to a slow disk.
+fn inspect(path: &Path, folders: &mut HashMap<PathBuf, bool>) -> Option<(Revision, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let folder = path.parent()?;
+    let direct = match folders.get(folder) {
+        Some(direct) => *direct,
+        None => {
+            let direct = folder.canonicalize().is_ok_and(|p| p == folder);
+            folders.insert(folder.to_owned(), direct);
+            direct
+        }
+    };
+    let m = path.symlink_metadata().ok()?;
+    (direct && m.is_file()).then(|| {
+        (
+            Revision(m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+            m.len(),
+        )
+    })
+}
 
 pub struct Library {
     root: PathBuf,
@@ -92,17 +116,12 @@ pub struct Library {
     file: PathBuf,
     /// False only for an older offline index that cannot be migrated yet.
     organized: bool,
+    /// Tag rows already read through this connection.
+    names: Mutex<HashMap<i64, u32>>,
 }
 
-type MediaRow = (
-    i64,
-    String,
-    i64,
-    bool,
-    String,
-    Option<String>,
-    Option<String>,
-);
+type MediaRow = (i64, String, i64, bool, String, Option<String>);
+type PostRow = (i64, i64, String, i64, Option<String>, Option<i64>);
 
 // Prefer a local database for unidentified filesystems too (including FUSE).
 fn local_mount(path: &Path, mounts: &str) -> bool {
@@ -238,6 +257,7 @@ async fn connect(
         offline,
         file,
         organized,
+        names: Default::default(),
     };
     if !offline {
         library.replay_moves().await?;
@@ -494,54 +514,93 @@ impl Library {
         self.page(0, i64::MAX).await
     }
 
+    /// Files after an ID, oldest first.
     pub async fn page(&self, after: i64, limit: i64) -> Result<Vec<Item>> {
+        self.rows("m.id>? ORDER BY m.id", after, limit).await
+    }
+    /// Files before an ID, newest first.
+    pub async fn newest(&self, before: i64, limit: i64) -> Result<Vec<Item>> {
+        self.rows("m.id<? ORDER BY m.id DESC", before, limit).await
+    }
+
+    async fn rows(&self, range: &str, from: i64, limit: i64) -> Result<Vec<Item>> {
         let mut tx = self.db.begin().await?;
-        let rows: Vec<MediaRow> = sqlx::query_as(if self.organized {
-            "SELECT m.id,m.path,m.added,s.media_id IS NOT NULL,coalesce(n.body,''),
-             (SELECT group_concat(collection_id) FROM collection_media c WHERE c.media_id=m.id),
-             (SELECT json_object('id',f.post_id,'account',f.account,'active',f.active,
-                'rating',json_extract(f.record,'$.rating'),'score',json_extract(f.record,'$.score'))
-              FROM transfers t JOIN favorites f ON f.account=t.account AND f.post_id=t.post_id
-              WHERE t.local_hash=m.sha256 ORDER BY f.active DESC,t.id DESC LIMIT 1)
-             FROM media m LEFT JOIN stars s ON s.media_id=m.id LEFT JOIN notes n ON n.media_id=m.id
-             WHERE m.id>? ORDER BY m.id LIMIT ?"
+        let columns = if self.organized {
+            "m.id,m.path,m.added,s.media_id IS NOT NULL,coalesce(n.body,''),
+             (SELECT group_concat(collection_id) FROM collection_media c WHERE c.media_id=m.id)
+             FROM media m LEFT JOIN stars s ON s.media_id=m.id LEFT JOIN notes n ON n.media_id=m.id"
         } else {
-            "SELECT id,path,0,0,'',NULL,NULL FROM media WHERE id>? ORDER BY id LIMIT ?"
-        })
-        .bind(after)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut tags = std::collections::HashMap::<i64, Vec<(String, String)>>::new();
-        if self.has_tags
-            && let Some((last, ..)) = rows.last()
-        {
-            let grouped: Vec<(i64, String, String)> = sqlx::query_as(
-                "SELECT mt.media_id, t.category, t.name FROM media_tags mt
-                 JOIN tags t ON mt.tag_id = t.id
-                 WHERE mt.media_id > ? AND mt.media_id <= ?
-                 ORDER BY mt.media_id, t.category, t.name",
-            )
-            .bind(after)
-            .bind(*last)
+            "m.id,m.path,0,0,'',NULL FROM media m"
+        };
+        let query = format!("SELECT {columns} WHERE {range} LIMIT ?");
+        let rows: Vec<MediaRow> = sqlx::query_as(&query)
+            .bind(from)
+            .bind(limit)
             .fetch_all(&mut *tx)
             .await?;
-            for (id, category, name) in grouped {
-                tags.entry(id).or_default().push((category, name));
+        let (Some(first), Some(last)) = (
+            rows.iter().map(|r| r.0).min(),
+            rows.iter().map(|r| r.0).max(),
+        ) else {
+            return Ok(vec![]);
+        };
+        let mut tags = HashMap::<i64, Vec<u32>>::new();
+        if self.has_tags {
+            // One row per file. Millions of single tags would take seconds.
+            let grouped: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT media_id,group_concat(tag_id) FROM media_tags
+                 WHERE media_id BETWEEN ? AND ? GROUP BY media_id",
+            )
+            .bind(first)
+            .bind(last)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut lists = Vec::with_capacity(grouped.len());
+            for (id, list) in grouped {
+                let ids: Result<Vec<i64>, _> = list.split(',').map(str::parse).collect();
+                lists.push((id, ids?));
+            }
+            let known = self.names(&mut tx, &lists).await?;
+            for (id, list) in lists {
+                let ids = list.iter().filter_map(|t| known.get(t).copied());
+                tags.insert(id, ids.collect());
             }
         }
-        if self.organized
-            && let Some((last, ..)) = rows.last()
-        {
+        let mut posts = HashMap::<i64, PostInfo>::new();
+        if self.organized {
             let personal: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT media_id,name FROM personal_tags WHERE media_id>? AND media_id<=? ORDER BY media_id,name",
+                "SELECT media_id,name FROM personal_tags WHERE media_id BETWEEN ? AND ?",
             )
-            .bind(after)
-            .bind(*last)
+            .bind(first)
+            .bind(last)
             .fetch_all(&mut *tx)
             .await?;
             for (id, name) in personal {
-                tags.entry(id).or_default().push(("personal".into(), name));
+                let tag = tags::intern("personal", &name);
+                tags.entry(id).or_default().push(tag);
+            }
+            // CROSS JOIN keeps this order, so only files in range are visited.
+            let linked: Vec<PostRow> = sqlx::query_as(
+                "SELECT m.id,f.post_id,f.account,f.active,
+                 CAST(json_extract(f.record,'$.rating') AS TEXT),
+                 CAST(json_extract(f.record,'$.score') AS INTEGER)
+                 FROM media m CROSS JOIN transfers t ON t.local_hash=m.sha256
+                 CROSS JOIN favorites f ON f.account=t.account AND f.post_id=t.post_id
+                 WHERE m.id BETWEEN ? AND ? ORDER BY m.id,f.active DESC,t.id DESC",
+            )
+            .bind(first)
+            .bind(last)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (media, id, account, active, rating, score) in linked {
+                // The first one is preferred.
+                posts.entry(media).or_insert_with(|| PostInfo {
+                    id,
+                    account: tags::word(&account),
+                    rating: rating.map(|r| tags::word(&r)),
+                    score,
+                    active,
+                });
             }
         }
         tx.commit().await?;
@@ -549,21 +608,21 @@ impl Library {
         let (offline, remote) = (self.offline, self.remote);
         spawn_blocking(move || {
             let available = !offline && online(&root, remote);
+            let mut folders = HashMap::new();
             rows.into_iter()
-                .map(|(id, name, added, starred, note, groups, post)| {
+                .map(|(id, name, added, starred, note, groups)| {
                     let path = PathBuf::from(name);
                     ensure!(valid_relative(&path), "Invalid stored path");
-                    let full = root.join(&path);
-                    let rev = available.then(|| revision(&full)).flatten();
+                    let found = available
+                        .then(|| inspect(&root.join(&path), &mut folders))
+                        .flatten();
                     Ok(Item {
                         id,
                         path,
-                        missing: rev.is_none(),
-                        revision: rev.unwrap_or_default(),
-                        tags: tags.remove(&id).unwrap_or_default(),
-                        size: rev
-                            .and_then(|_| full.metadata().ok())
-                            .map_or(0, |m| m.len()),
+                        missing: found.is_none(),
+                        revision: found.map(|f| f.0).unwrap_or_default(),
+                        tags: Tags::new(tags.remove(&id).unwrap_or_default()),
+                        size: found.map_or(0, |f| f.1),
                         added,
                         starred,
                         note,
@@ -572,12 +631,44 @@ impl Library {
                             .flat_map(|g| g.split(','))
                             .filter_map(|g| g.parse().ok())
                             .collect(),
-                        post: post.and_then(|p| serde_json::from_str(&p).ok()),
+                        post: posts.remove(&id),
                     })
                 })
                 .collect()
         })
         .await?
+    }
+
+    /// Shared numbers for the tags in these lists. Names are read once.
+    async fn names(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        lists: &[(i64, Vec<i64>)],
+    ) -> Result<HashMap<i64, u32>> {
+        let mut known = std::mem::take(&mut *self.names.lock().unwrap());
+        let mut new: Vec<_> = lists.iter().flat_map(|l| &l.1).copied().collect();
+        new.retain(|id| !known.contains_key(id));
+        new.sort_unstable();
+        new.dedup();
+        if !new.is_empty() {
+            let rows: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT id,category,name FROM tags WHERE id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(serde_json::to_string(&new)?)
+            .fetch_all(db)
+            .await?;
+            for (id, category, name) in rows {
+                known.insert(id, tags::intern(&category, &name));
+            }
+        }
+        // The caller needs only its own page.
+        let page = lists
+            .iter()
+            .flat_map(|l| &l.1)
+            .filter_map(|id| Some((*id, *known.get(id)?)))
+            .collect();
+        *self.names.lock().unwrap() = known;
+        Ok(page)
     }
 }
 
@@ -606,27 +697,21 @@ mod tests {
         let library = open(temp.path()).await?;
         let page = library.page(0, 1).await?;
         assert_eq!(
-            page[0].tags,
-            vec![
-                ("artist".into(), "main_artist".into()),
-                ("general".into(), "red".into())
-            ]
+            page[0].tags.list(),
+            [("artist", "main_artist"), ("general", "red")]
         );
         fs::remove_file(b)?;
         let next = library.page(page[0].id, 1).await?;
         assert!(next[0].missing);
-        assert_eq!(next[0].tags, vec![("species".into(), "dragon".into())]);
+        assert_eq!(next[0].tags.list(), [("species", "dragon")]);
         fs::write(a.with_extension("json"), r#"{"tags":{"general":["blue"]}}"#)?;
         library.import(vec![a.clone()]).await?;
         fs::write(a.with_extension("json"), b"broken")?;
         library.import(vec![a.clone()]).await?;
-        assert_eq!(
-            library.list().await?[0].tags,
-            vec![("general".into(), "blue".into())]
-        );
+        assert_eq!(library.list().await?[0].tags.list(), [("general", "blue")]);
         fs::write(&a, b"replacement")?;
         library.import(vec![a]).await?;
-        assert!(library.list().await?[0].tags.is_empty());
+        assert!(library.list().await?[0].tags.list().is_empty());
         Ok(())
     }
 

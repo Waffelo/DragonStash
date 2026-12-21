@@ -2,6 +2,7 @@
 //! disambiguate a tag from an identically named file. All terms must hold.
 use crate::{
     library::{Item, Kind},
+    tags::{self, Finder},
     widgets::*,
 };
 use adw::prelude::*;
@@ -9,6 +10,8 @@ use gtk::{gdk, glib};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
+    ops::Bound,
+    path::Path,
     rc::Rc,
 };
 
@@ -26,6 +29,12 @@ struct Term {
     scope: Scope,
     exclude: bool,
     value: String,
+}
+/// A term with everything that does not depend on the file worked out.
+struct Check {
+    term: Term,
+    tag: Finder,
+    post: Option<i64>,
 }
 
 fn parse(token: &str) -> Option<Term> {
@@ -52,24 +61,44 @@ fn parse(token: &str) -> Option<Term> {
     })
 }
 
+/// Write the lowercase path into a buffer that is reused for every file.
+fn lower(path: &Path, into: &mut String) {
+    let text = path.to_string_lossy();
+    into.clear();
+    if text.is_ascii() {
+        into.push_str(&text);
+        into.make_ascii_lowercase();
+    } else {
+        into.push_str(&text.to_lowercase());
+    }
+}
+
 /// Stored tags are lowercase on every import path, as are parsed terms.
 pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
-    let terms: Vec<_> = query.split_whitespace().filter_map(parse).collect();
-    let use_path = terms
+    let checks: Vec<_> = query
+        .split_whitespace()
+        .filter_map(parse)
+        .map(|term| Check {
+            tag: Finder::new(&term.value),
+            post: term.value.parse().ok(),
+            term,
+        })
+        .collect();
+    let use_path = checks
         .iter()
-        .any(|t| matches!(t.scope, Scope::Any | Scope::File));
+        .any(|c| matches!(c.term.scope, Scope::Any | Scope::File));
+    let path = RefCell::new(String::new());
     move |item| {
-        let path = use_path.then(|| item.path.to_string_lossy().to_lowercase());
-        terms.iter().all(|term| {
-            let tag = || item.tags.iter().any(|(_, name)| *name == term.value);
-            let file = || path.as_ref().is_some_and(|p| p.contains(&term.value));
-            let post = || {
-                item.post
-                    .as_ref()
-                    .is_some_and(|p| term.value.parse() == Ok(p.id))
-            };
+        if use_path {
+            lower(&item.path, &mut path.borrow_mut());
+        }
+        checks.iter().all(|check| {
+            let term = &check.term;
+            let tag = || check.tag.matches(&item.tags);
+            let file = || path.borrow().contains(&term.value);
+            let post = || check.post.is_some() && item.post.as_ref().map(|p| p.id) == check.post;
             let matched = match term.scope {
-                Scope::Any => file() || tag() || post(),
+                Scope::Any => tag() || post() || file(),
                 Scope::Tag => tag(),
                 Scope::File => file(),
                 Scope::Post => post(),
@@ -84,7 +113,7 @@ pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
                 Scope::Rating => item
                     .post
                     .as_ref()
-                    .and_then(|p| p.rating.as_deref())
+                    .and_then(|p| p.rating)
                     .is_some_and(|r| term.value.starts_with(r)),
             };
             matched != term.exclude
@@ -94,15 +123,15 @@ pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
 
 struct Known {
     count: usize,
-    group: String,
+    group: &'static str,
 }
 // Sorted by tag name for logarithmic prefix lookup on each search change.
 #[derive(Default)]
-pub struct Index(BTreeMap<String, Known>);
+pub struct Index(BTreeMap<&'static str, Known>);
 
 impl Index {
     /// Common tags first, including matches in the middle of a name.
-    fn discover(&self, text: &str, group: Option<&str>) -> Vec<(&String, &Known)> {
+    fn discover(&self, text: &str, group: Option<&str>) -> Vec<(&'static str, &Known)> {
         let words = text.to_lowercase();
         let parts: Vec<_> = words.split_whitespace().collect();
         let mut matches: Vec<_> = self
@@ -112,8 +141,9 @@ impl Index {
                 group.is_none_or(|g| known.group == g)
                     && parts.iter().all(|word| name.contains(word))
             })
+            .map(|(name, known)| (*name, known))
             .collect();
-        let rank = |(a, x): &(&String, &Known), (b, y): &(&String, &Known)| {
+        let rank = |(a, x): &(&str, &Known), (b, y): &(&str, &Known)| {
             y.count.cmp(&x.count).then_with(|| a.cmp(b))
         };
         if matches.len() > 50 {
@@ -125,14 +155,8 @@ impl Index {
     }
 
     pub fn add(&mut self, items: &[Item]) {
-        let mut seen = HashSet::new();
-        for item in items {
-            seen.clear();
-            for (group, name) in &item.tags {
-                if seen.insert(name) {
-                    self.adjust(group, name, 1);
-                }
-            }
+        for (group, name, files) in tags::count(items.iter().map(|i| &i.tags)) {
+            self.adjust(group, name, files as isize);
         }
     }
     /// Follow a tag edit without recounting the library.
@@ -144,17 +168,17 @@ impl Index {
             }
         } else if delta > 0 {
             self.0.insert(
-                name.to_owned(),
+                tags::name(name),
                 Known {
                     count: delta as usize,
-                    group: group.to_owned(),
+                    group: tags::word(group),
                 },
             );
         }
     }
 }
 
-fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, &'a Known, bool)> {
+fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'static str, &'a Known, bool)> {
     let token = query.rsplit(char::is_whitespace).next().unwrap_or_default();
     let Some(term) = parse(token) else {
         return vec![];
@@ -164,10 +188,10 @@ fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, &'a Known
     }
     counts
         .0
-        .range(term.value.clone()..)
+        .range::<str, _>((Bound::Included(term.value.as_str()), Bound::Unbounded))
         .take_while(|(name, _)| name.starts_with(&term.value))
         .take(8)
-        .map(|(name, known)| (name, known, term.exclude))
+        .map(|(name, known)| (*name, known, term.exclude))
         .collect()
 }
 
@@ -176,7 +200,7 @@ fn suggestions<'a>(counts: &'a Index, query: &str) -> Vec<(&'a String, &'a Known
 fn finish(counts: &Index, text: &str) -> Option<String> {
     let t = parse(text)?;
     let scope = match t.scope {
-        Scope::Any if !counts.0.contains_key(&t.value) => "",
+        Scope::Any if !counts.0.contains_key(t.value.as_str()) => "",
         Scope::Any | Scope::Tag => "tag:",
         Scope::File => "file:",
         Scope::Type => "type:",
@@ -441,7 +465,7 @@ impl Search {
             let include = gtk::ToggleButton::new();
             let exclude = gtk::ToggleButton::new();
             include.set_hexpand(true);
-            chip_class(&include, &known.group);
+            chip_class(&include, known.group);
             let line = hbox(6);
             let tag = chip_label(name);
             tag.set_hexpand(true);
@@ -517,7 +541,7 @@ impl Search {
             let name = body.strip_prefix("tag:").unwrap_or(body);
             let counts = self.counts.borrow();
             let group = match counts.0.get(name) {
-                Some(known) if body.starts_with("tag:") => known.group.as_str(),
+                Some(known) if body.starts_with("tag:") => known.group,
                 _ => "other",
             };
             chip_class(&b, group);
@@ -564,7 +588,7 @@ impl Search {
             b.set_focus_on_click(false);
             let r = hbox(8);
             let chip = hbox(0);
-            chip_class(&chip, &known.group);
+            chip_class(&chip, known.group);
             if exclude {
                 chip.add_css_class("excluded");
             }
@@ -602,13 +626,9 @@ impl Search {
         clear(&self.tags);
         let Some(item) = item else { return };
         let counts = self.counts.borrow();
+        let all = item.tags.list();
         for group in GROUPS {
-            let names: Vec<_> = item
-                .tags
-                .iter()
-                .filter(|(g, _)| g == group)
-                .map(|(_, n)| n)
-                .collect();
+            let names: Vec<_> = all.iter().filter(|t| t.0 == group).map(|t| t.1).collect();
             if names.is_empty() {
                 continue;
             }
@@ -657,10 +677,10 @@ impl Search {
                     .unwrap()
                     .set_pixel_size(10);
                 x.add_css_class("minus");
-                let (s, name, remove) = (self.clone(), name.clone(), remove.clone());
+                let (s, remove) = (self.clone(), remove.clone());
                 x.connect_clicked(move |_| {
                     if personal {
-                        remove(&name);
+                        remove(name);
                     } else {
                         s.add(&format!("-tag:{name}"));
                     }
@@ -779,10 +799,7 @@ mod tests {
         Item {
             id: 1,
             path: path.into(),
-            tags: tags
-                .iter()
-                .map(|name| ("general".into(), name.to_string()))
-                .collect(),
+            tags: tags.iter().map(|name| ("general", *name)).collect(),
             ..Default::default()
         }
     }
@@ -800,7 +817,7 @@ mod tests {
         let post = Item {
             post: Some(crate::library::PostInfo {
                 id: 482,
-                rating: Some("q".into()),
+                rating: Some("q"),
                 ..Default::default()
             }),
             ..item("b.webm", &[])
@@ -821,7 +838,7 @@ mod tests {
         counts.adjust("artist", "dragonfall", 1);
         let names = |text: &str, group| -> Vec<String> {
             let found = counts.discover(text, group);
-            found.into_iter().map(|(name, _)| name.clone()).collect()
+            found.into_iter().map(|(name, _)| name.to_owned()).collect()
         };
         assert_eq!(
             names("DRAG", None),
@@ -839,7 +856,7 @@ mod tests {
         let result = suggestions(&counts, "snow -D");
         assert_eq!(result.len(), 2);
         assert_eq!(
-            (result[0].0.as_str(), result[0].1.count, result[0].2),
+            (result[0].0, result[0].1.count, result[0].2),
             ("dog", 2, true)
         );
         assert!(suggestions(&counts, "snow ").is_empty());

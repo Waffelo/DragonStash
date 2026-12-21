@@ -2,7 +2,10 @@
 //! the CSS text color without depending on the desktop icon theme.
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, subclass::prelude::*};
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 mod imp {
     use super::*;
@@ -284,11 +287,21 @@ impl Pose {
         }
     }
 }
+/// Every tile holds one of these, so each picture is decoded only once.
 pub fn set_mascot(image: &gtk::Image, pose: Pose) {
-    image.set_resource(Some(&format!(
-        "/io/github/dragonstash/DragonStash/branding/states/{}.png",
-        pose.resource()
-    )));
+    thread_local! {
+        static LOADED: RefCell<HashMap<&'static str, gdk::Texture>> = RefCell::default();
+    }
+    let name = pose.resource();
+    let texture = LOADED.with_borrow_mut(|loaded| {
+        let load = || {
+            gdk::Texture::from_resource(&format!(
+                "/io/github/dragonstash/DragonStash/branding/states/{name}.png"
+            ))
+        };
+        loaded.entry(name).or_insert_with(load).clone()
+    });
+    image.set_paintable(Some(&texture));
 }
 pub fn mascot(pose: Pose, size: i32) -> gtk::Image {
     let image = gtk::Image::new();
