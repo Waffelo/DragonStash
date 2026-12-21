@@ -1,8 +1,11 @@
 # Feature plugin API — proposal
 
-Status: planning only. No plugin runtime, public API or new dependency is
-implemented. The user wants an easy way to add features such as buttons,
-actions and panels without modifying DragonStash itself.
+Status: deferred at the user's request (2026-12-21). Retained for possible
+future discussion; no plugin runtime, public API or new dependency is
+implemented. Resume only if requested.
+
+The draft explores adding features such as buttons, actions and panels
+without modifying DragonStash itself.
 
 ## Author experience
 

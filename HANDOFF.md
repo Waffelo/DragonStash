@@ -5,7 +5,7 @@ Updated 2026-12-21. Branch `feat/m5-m6-compact-ui`, not merged or pushed.
 ## Start here
 
 - Latest build: `./build/dragonstash`. Branding is committed as `7193f66`; the remaining browser, help, preferences and Flatpak work is checkpointed with this handoff. Keep the user's design exports and `temporary/` source artwork out of implementation commits.
-- Current direction: plan an extension API for adding buttons, actions and other features. See `docs/plugins.md`; the API and JavaScript runtime direction are proposals, not implemented or approved dependencies.
+- Current direction: plugin support is deferred at the user's request. Keep `docs/plugins.md` as a draft for possible future use; resume only if requested. Focus remains on the existing release checks.
 - Waiting on the user, real e621: pool covers and sorting in Browse pools, then downloading a small pool and reading it in order (last M7 check).
 - Still open for M6: check whether the installed Flatpak is current before testing sandbox AVIF, keyring and file dialogs. Do not install anything. Main page, Flathub homepage and GitHub releases remain release tasks.
 - Full check used last session: `cargo fmt --check`, Clippy, unit tests, window test at 1× and `DRAGONSTASH_SCALE=2`, then `meson compile -C build`. Set `BLUEPRINT_COMPILER` for all of them, including Meson.
@@ -25,7 +25,7 @@ Updated 2026-12-21. Branch `feat/m5-m6-compact-ui`, not merged or pushed.
 - The search filter button opens a picker (`Search::filters`): media type, rating, and stash tags by category or partial name with include/exclude. It shows the 50 most common matches. All popovers are now flat with 3 px corners.
 - Pre-commit checks: formatting, Clippy, 60 unit tests (4 ignored), the full hidden window test at 1× and the About initial-position test at 2× passed. Earlier full 2× window runs also passed. Meson build passed before this checkpoint. Existing GTK focus warning persists.
 - Supplied branding is integrated: desktop/titlebar icons, state illustrations and the full logo in About and README. About starts at its logo, rather than scrolling to Copy diagnostics.
-- Slideshow remains deferred. M8 branding is implemented; M9 extension API planning is now requested.
+- Slideshow and M9 plugin support remain deferred. M8 branding is implemented.
 - `.claude/worktrees/m5-m6` belongs to an older session with no code changes. This branch replaces it.
 - `design/reference/Compact/` and two PNGs beside it are the user's untracked files. Left uncommitted on purpose.
 
