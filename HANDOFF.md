@@ -5,6 +5,8 @@ Updated 2026-12-21. Branch `feat/m5-m6-compact-ui`, not merged or pushed.
 ## Start here
 
 - Latest build: `./build/dragonstash`, now a release build (`meson configure build -Dbuildtype=release`). Branding is committed as `7193f66`; the remaining browser, help, preferences and Flatpak work is checkpointed with this handoff. Keep the user's design exports and `temporary/` source artwork out of implementation commits.
+- Last session: memory and speed work (`7bf2fce`). The user said no more optimization for now. Numbers are in the plan's Progress entry. Not checked: the window test at 2×, the user's real stash, live e621, and the mascot on a missing tile by eye.
+- Waiting on the user: how the release build feels with the real stash, mainly searching and leaving and reopening Browse.
 - Current direction: plugin support is deferred at the user's request. Keep `docs/plugins.md` as a draft for possible future use; resume only if requested. Focus remains on the existing release checks.
 - Waiting on the user, real e621: pool covers and sorting in Browse pools, then downloading a small pool and reading it in order (last M7 check).
 - Still open for M6: check whether the installed Flatpak is current before testing sandbox AVIF, keyring and file dialogs. Do not install anything. Main page, Flathub homepage and GitHub releases remain release tasks.
@@ -45,6 +47,10 @@ See `docs/branding.md`. `design/ASTRA.md` is historical.
 
 - **e621 pages** (`online.rs`, `remote.rs`): one API request per second, previews up to six at a time from the file server. An open post sharpens from preview to sample to original in its own lane and loads its neighbors afterwards. Previews and samples are kept in `dragonstash/online` (256 MiB) unless thumbnails on disk are off. Leaving a tile cancels its request. The account's blacklist is loaded first and nothing is shown without it. Downloads of posts that are not favorites use `favorites.wanted`. Favoriting only changes e621, the next sync downloads the file.
 - **Pools**: `pool_posts` keeps the reading order. `Explorer::reading` applies it to the grid and viewer.
+- **Tags in memory** (`tags.rs`): `Item::tags` holds numbers, use `list()` for names. Names stay until the program ends.
+- **Loading**: newest files first unless sorted oldest first, 256 rows and then 2048 at a time. A refresh only replaces rows that changed.
+- **Tiles**: a search builds about 80 at once, so keep `factory` setup in `grid.rs` cheap. Decoding a picture there made searches take 400 ms.
+- **Benchmark**: `large_library` uses 40 tags and a post per file. Older numbers in the plan used 12 tags and no posts, so do not compare them.
 - **Mascot**: `widgets::mascot` selects bundled state illustrations. `docs/branding.md` maps their uses.
 - **Live rows** (`live.rs`): new files join the grid during a sync. If the user is scrolled down or in the viewer they are held back behind a button. Reloads edit rows in place, so the view never jumps.
 - **Missing files**: every sync calls `restore_missing`, which queues lost files ahead of new favorites.
