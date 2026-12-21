@@ -18,6 +18,14 @@ impl Explorer {
         side.set_visible(false);
         page.append(&body);
 
+        main.append(&mascot(
+            if self.model.n_items() > 0 {
+                Pose::Found
+            } else {
+                Pose::Waiting
+            },
+            120,
+        ));
         let g = card(&main, "Add your files");
         let account = self.groups.borrow().accounts.first().cloned();
         if let Some(a) = account {

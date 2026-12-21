@@ -944,6 +944,21 @@ impl Explorer {
     }
 
     fn build_chrome(&self) {
+        // The brand already supplies the icon; keep the desktop's button order.
+        let layout = gtk::Settings::default()
+            .unwrap()
+            .property::<String>("gtk-decoration-layout")
+            .split(':')
+            .map(|side| {
+                side.split(',')
+                    .filter(|button| !matches!(*button, "icon" | "menu"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+        self.get::<gtk::HeaderBar>("header")
+            .set_decoration_layout(Some(&layout));
         let brand = self.get::<gtk::Box>("brand");
         let logo = icon("logo");
         logo.set_pixel_size(20);
@@ -1134,7 +1149,7 @@ impl Explorer {
         self.install_live();
         self.install_online();
         self.get::<gtk::Box>("empty")
-            .prepend(&mascot(Pose::Waiting, 96));
+            .prepend(&mascot(Pose::Waiting, 160));
         let window = self.get::<adw::ApplicationWindow>("window");
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1242,6 +1257,10 @@ fn main() -> glib::ExitCode {
 }
 
 fn show(app: Option<&adw::Application>) -> Explorer {
+    branding_resources();
+    gtk::IconTheme::for_display(&gdk::Display::default().unwrap())
+        .add_resource_path("/io/github/dragonstash/DragonStash/icons");
+    gtk::Window::set_default_icon_name("io.github.dragonstash.DragonStash");
     let css = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(
         &gdk::Display::default().unwrap(),

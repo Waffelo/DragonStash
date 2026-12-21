@@ -1,5 +1,7 @@
 # DragonStash
 
+![DragonStash](data/branding/logo.png)
+
 Local image library for Linux. Explore local images and videos offline without credentials.
 
 ## Launch

@@ -182,6 +182,36 @@ fn explorer_smoke() {
         .collect();
     files.push(files[0].clone());
     let s = show(None);
+    for (name, width, height) in [
+        ("branding/logo.png", 1536, 1024),
+        ("branding/icons/titlebar-64.png", 64, 64),
+        (
+            "icons/512x512/apps/io.github.dragonstash.DragonStash.png",
+            512,
+            512,
+        ),
+        ("branding/states/stash-empty.png", 550, 356),
+        ("branding/states/stash-found.png", 560, 358),
+        ("branding/states/searching.png", 598, 374),
+        ("branding/states/file-missing.png", 424, 382),
+        ("branding/states/error.png", 558, 336),
+    ] {
+        let bytes = gio::resources_lookup_data(
+            &format!("/io/github/dragonstash/DragonStash/{name}"),
+            gio::ResourceLookupFlags::NONE,
+        )
+        .unwrap();
+        let texture = gdk::Texture::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            (texture.width(), texture.height()),
+            (width, height),
+            "{name}"
+        );
+    }
+    assert!(
+        gtk::IconTheme::for_display(&gdk::Display::default().unwrap())
+            .has_icon("io.github.dragonstash.DragonStash")
+    );
     let window = s.get::<adw::ApplicationWindow>("window");
     let wait = || pump(500, || s.working.get());
     shot(&s, "welcome");
@@ -199,6 +229,9 @@ fn explorer_smoke() {
     s.selection.select_item(2, true);
     wait();
     shot(&s, "explorer");
+    s.go(Page::Setup);
+    shot(&s, "setup-found");
+    s.go(Page::Library(View::All));
     s.exercise_context_click(1);
     s.selection.select_item(2, true);
     let nav = s.get::<gtk::Box>("nav");

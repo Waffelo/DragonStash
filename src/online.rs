@@ -107,6 +107,7 @@ struct Browser {
     scroll: gtk::ScrolledWindow,
     status: RefCell<String>,
     message: gtk::Label,
+    mascot: gtk::Image,
     action: gtk::Button,
     pools: gtk::Box,
     detail: gtk::Box,
@@ -346,6 +347,7 @@ impl Explorer {
                 &b,
                 "Connect an e621 account to browse from here.",
                 "Add account…",
+                Pose::Waiting,
             );
         }
         self.online_more(&b, true);
@@ -422,7 +424,8 @@ impl Explorer {
         let empty = vbox(12);
         empty.set_valign(gtk::Align::Center);
         empty.set_halign(gtk::Align::Center);
-        empty.append(&mascot(Pose::Waiting, 96));
+        let mascot = mascot(Pose::Waiting, 160);
+        empty.append(&mascot);
         let message = label("", &["subtle"]);
         message.set_wrap(true);
         message.set_justify(gtk::Justification::Center);
@@ -468,6 +471,7 @@ impl Explorer {
             scroll: scroll.clone(),
             status: Default::default(),
             message,
+            mascot,
             action: action.clone(),
             pools,
             detail,
@@ -544,7 +548,8 @@ impl Explorer {
         }
         b
     }
-    fn online_message(&self, b: &Browser, text: &str, action: &str) {
+    fn online_message(&self, b: &Browser, text: &str, action: &str, pose: Pose) {
+        set_mascot(&b.mascot, pose);
         b.message.set_label(text);
         b.action.set_label(action);
         b.action.set_visible(!action.is_empty());
@@ -567,7 +572,7 @@ impl Explorer {
             b.title.set_label(&b.name());
             b.save_pool.set_visible(b.pool.borrow().is_some());
             self.chrome();
-            self.online_message(b, "Loading…", "");
+            self.online_message(b, "Loading…", "", Pose::Searching);
         }
         if b.busy.get() || b.end.get() {
             return;
@@ -635,7 +640,7 @@ impl Explorer {
                     b.set_status(&e);
                     s.show_status();
                     if page == 1 {
-                        s.online_message(&b, &e, "Try again");
+                        s.online_message(&b, &e, "Try again", Pose::Error);
                     }
                 }
             }
@@ -708,7 +713,7 @@ impl Explorer {
             // A page can be hidden completely, so look a little further.
             self.online_more(b, false);
         } else {
-            self.online_message(b, &format!("Nothing found{hidden}"), "");
+            self.online_message(b, &format!("Nothing found{hidden}"), "", Pose::Waiting);
         }
     }
 

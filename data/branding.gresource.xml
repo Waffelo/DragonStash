@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/dragonstash/DragonStash">
+    <file>branding/logo.png</file>
+    <file>branding/icons/titlebar-64.png</file>
+    <file alias="icons/512x512/apps/io.github.dragonstash.DragonStash.png">branding/icons/app-512.png</file>
+    <file>branding/states/error.png</file>
+    <file>branding/states/file-missing.png</file>
+    <file>branding/states/searching.png</file>
+    <file>branding/states/stash-empty.png</file>
+    <file>branding/states/stash-found.png</file>
+  </gresource>
+</gresources>

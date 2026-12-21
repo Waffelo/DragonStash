@@ -158,7 +158,6 @@ impl Tank {
 
 fn shape(name: &str) -> &'static str {
     match name {
-        "logo" => "M3 6l7 2 3-6 2 6 7 1-5 4 2 8-6-4-4 5-1-6-6-2 5-3z",
         "grid" => "M4 4h6v6h-6z M14 4h6v6h-6z M4 14h6v6h-6z M14 14h6v6h-6z",
         "list" => "M9 6h12 M9 12h12 M9 18h12 M4 6h.01 M4 12h.01 M4 18h.01",
         "clock" => "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0 -18z M12 7v5l3.5 2",
@@ -191,7 +190,6 @@ fn shape(name: &str) -> &'static str {
         "muted" => "M4 9.5v5h3.5l5 4v-13l-5 4z M16 9.5l5 5 M21 9.5l-5 5",
         "copy" => "M9 9h11v11h-11z M5 15h-1v-11h11v1",
         "info" => "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0 -18z M12 11v5.5 M12 7.5h.01",
-        "mascot" => "M4 5h16v14h-16z M9.8 10a2.2 2.2 0 1 1 3.2 2c-.7 .4 -1 .8 -1 1.5 M12 16h.01",
         "plus" => "M12 5v14 M5 12h14",
         "minus" => "M5 12h14",
         "close" => "M6 6l12 12 M18 6l-12 12",
@@ -223,10 +221,13 @@ pub fn paintable(name: &str) -> Icon {
         .replace(Some(gsk::Path::parse(shape(name)).expect("valid icon")));
     icon.imp()
         .filled
-        .set(matches!(name, "logo" | "heart-filled" | "play"));
+        .set(matches!(name, "heart-filled" | "play"));
     icon
 }
 pub fn icon(name: &str) -> gtk::Image {
+    if name == "logo" {
+        return artwork("icons/titlebar-64", 16);
+    }
     let image = gtk::Image::from_paintable(Some(&paintable(name)));
     image.set_pixel_size(16);
     image
@@ -244,20 +245,54 @@ pub fn icon_button(name: &str, tip: &str) -> gtk::Button {
     set_icon(&b, name, tip);
     b
 }
-/// Where the mascot will appear. Every spot uses `mascot`, so the artwork can
-/// replace the neutral placeholder here without touching any page.
+/// Register once, including for standalone Cargo builds and window tests.
+pub fn branding_resources() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        gtk::gio::resources_register_include!("branding.gresource")
+            .expect("valid bundled branding resources");
+    });
+}
+
+pub fn artwork(name: &str, size: i32) -> gtk::Image {
+    let image = gtk::Image::from_resource(&format!(
+        "/io/github/dragonstash/DragonStash/branding/{name}.png"
+    ));
+    image.set_pixel_size(size);
+    image
+}
+
+/// Shared state illustrations, fitted without cropping.
 #[derive(Clone, Copy)]
 pub enum Pose {
     /// A file is missing or cannot be shown.
     Confused,
     /// Nothing here yet.
     Waiting,
+    Searching,
+    Found,
+    Error,
+}
+impl Pose {
+    fn resource(self) -> &'static str {
+        match self {
+            Self::Confused => "file-missing",
+            Self::Waiting => "stash-empty",
+            Self::Searching => "searching",
+            Self::Found => "stash-found",
+            Self::Error => "error",
+        }
+    }
+}
+pub fn set_mascot(image: &gtk::Image, pose: Pose) {
+    image.set_resource(Some(&format!(
+        "/io/github/dragonstash/DragonStash/branding/states/{}.png",
+        pose.resource()
+    )));
 }
 pub fn mascot(pose: Pose, size: i32) -> gtk::Image {
-    let image = icon(match pose {
-        Pose::Confused => "mascot",
-        Pose::Waiting => "image",
-    });
+    let image = gtk::Image::new();
+    set_mascot(&image, pose);
     image.set_pixel_size(size);
     image.add_css_class("mascot");
     image
