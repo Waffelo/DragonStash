@@ -44,7 +44,21 @@ cargo clippy --locked --all-targets -- -D warnings
 tools/headless.sh cargo test --locked explorer_smoke -- --ignored
 ```
 
-The last test drives the real window in an invisible KWin session. Set DRAGONSTASH_SCREENSHOTS to a folder to save each screen. The Flatpak manifest is for development and fetches crates during compilation. Packaging is unverified.
+The last test drives the real window in an invisible KWin session. Set DRAGONSTASH_SCREENSHOTS to a folder to save each screen.
+
+### Flatpak development build
+
+Builder downloads and verifies crates before compilation. Once the SDK and sources are cached, add `--disable-download` to build offline.
+
+```sh
+flatpak run org.flatpak.Builder --user --force-clean --disable-rofiles-fuse build-flatpak flatpak/io.github.dragonstash.DragonStash.json
+```
+
+After changing `Cargo.lock`, regenerate the source list and commit both files together:
+
+```sh
+flatpak run --command=flatpak-cargo-generator org.flatpak.Builder Cargo.lock -o flatpak/cargo-sources.json
+```
 
 Open [The night shift](tools/office.html) in a narrow browser window alongside Codex for an animated snapshot of the initial team.
 

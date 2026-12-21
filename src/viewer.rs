@@ -296,6 +296,16 @@ pub fn listen(
     player
 }
 impl Hover {
+    pub fn progress(&self) -> (f64, f64) {
+        let seconds = |v: &AtomicU64| v.load(Ordering::Relaxed) as f64 / 1000.;
+        (seconds(&self.clock.position), seconds(&self.clock.length))
+    }
+
+    pub fn seek(&self, seconds: f64) {
+        let ms = (seconds.clamp(0., self.progress().1) * 1000.) as u64;
+        self.clock.position.store(ms, Ordering::Relaxed);
+        self.clock.seek.store(ms, Ordering::Relaxed);
+    }
     pub fn set_volume(&self, value: u32) {
         self.clock
             .volume
@@ -848,11 +858,7 @@ impl Viewer {
         self.moved.set(std::time::Instant::now());
     }
     fn show_time(&self, at: f64, length: f64) {
-        self.timeline.set_range(0., length.max(0.1));
-        self.timeline.set_value(at);
-        let text = |s: f64| format!("{}:{:02}", s as u64 / 60, s as u64 % 60);
-        self.time
-            .set_label(&format!("{} / {}", text(at), text(length)));
+        show_time(&self.timeline, &self.time, at, length);
     }
     /// Position and length in seconds while a file is loaded for playback.
     pub fn clock(&self) -> Option<(f64, f64)> {
@@ -959,6 +965,44 @@ impl Viewer {
     }
 }
 
+pub(super) fn show_time(timeline: &gtk::Scale, time: &gtk::Label, at: f64, length: f64) {
+    timeline.set_range(0., length.max(0.1));
+    timeline.set_value(at);
+    let text = |s: f64| format!("{}:{:02}", s as u64 / 60, s as u64 % 60);
+    time.set_label(&format!("{} / {}", text(at), text(length)));
+}
+
+pub(super) struct Transport {
+    pub bar: gtk::Box,
+    pub play: gtk::Button,
+    pub timeline: gtk::Scale,
+    pub time: gtk::Label,
+    pub mute: gtk::Button,
+}
+
+pub(super) fn transport() -> Transport {
+    let bar = hbox(10);
+    bar.add_css_class("player-bar");
+    bar.set_valign(gtk::Align::End);
+    let play = icon_button("play", "Play (Space)");
+    let time = label("", &[]);
+    let timeline = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
+    timeline.set_hexpand(true);
+    timeline.update_property(&[gtk::accessible::Property::Label("Playback position")]);
+    bar.append(&play);
+    bar.append(&timeline);
+    bar.append(&time);
+    let mute = icon_button("volume", "Mute (M)");
+    bar.append(&mute);
+    Transport {
+        bar,
+        play,
+        timeline,
+        time,
+        mute,
+    }
+}
+
 pub fn show(
     items: Vec<Entry>,
     index: usize,
@@ -993,20 +1037,14 @@ pub fn show(
     play.set_visible(false);
     over.add_overlay(&play);
     let big = play;
-    let bar = hbox(10);
-    bar.add_css_class("player-bar");
-    bar.set_valign(gtk::Align::End);
+    let Transport {
+        bar,
+        play,
+        timeline,
+        time,
+        mute,
+    } = transport();
     bar.set_visible(false);
-    let play = icon_button("play", "Play (Space)");
-    let time = label("", &[]);
-    let timeline = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
-    timeline.set_hexpand(true);
-    timeline.update_property(&[gtk::accessible::Property::Label("Playback position")]);
-    bar.append(&play);
-    bar.append(&timeline);
-    bar.append(&time);
-    let mute = icon_button("volume", "Mute (M)");
-    bar.append(&mute);
     let level = gtk::Scale::with_range(gtk::Orientation::Vertical, 0., 100., 5.);
     level.set_inverted(true);
     level.set_height_request(120);

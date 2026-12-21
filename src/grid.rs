@@ -220,14 +220,17 @@ impl Explorer {
     /// GTK keeps about 30 rows of the maximum column count alive, so never
     /// allow more columns than the window can show.
     fn fit_columns(&self) {
+        self.fit_grid(&self.get("grid"), &self.get("gallery"));
+    }
+
+    pub(super) fn fit_grid(&self, grid: &gtk::GridView, scroll: &gtk::ScrolledWindow) {
         let cfg = self.settings.borrow();
-        let width = self.get::<gtk::ScrolledWindow>("gallery").width() - 14;
-        let columns = if cfg.list {
+        let width = scroll.width() - 14;
+        let columns = if grid.has_css_class("rows") {
             1
         } else {
             (width / (cfg.tile + cfg.gap)).clamp(1, 40) as u32
         };
-        let grid = self.get::<gtk::GridView>("grid");
         if width > 0 && grid.max_columns() != columns {
             grid.set_max_columns(columns);
         }

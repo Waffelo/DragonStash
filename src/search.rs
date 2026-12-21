@@ -101,6 +101,29 @@ struct Known {
 pub struct Index(BTreeMap<String, Known>);
 
 impl Index {
+    /// Common tags first, including matches in the middle of a name.
+    fn discover(&self, text: &str, group: Option<&str>) -> Vec<(&String, &Known)> {
+        let words = text.to_lowercase();
+        let parts: Vec<_> = words.split_whitespace().collect();
+        let mut matches: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(name, known)| {
+                group.is_none_or(|g| known.group == g)
+                    && parts.iter().all(|word| name.contains(word))
+            })
+            .collect();
+        let rank = |(a, x): &(&String, &Known), (b, y): &(&String, &Known)| {
+            y.count.cmp(&x.count).then_with(|| a.cmp(b))
+        };
+        if matches.len() > 50 {
+            matches.select_nth_unstable_by(50, rank);
+            matches.truncate(50);
+        }
+        matches.sort_unstable_by(rank);
+        matches
+    }
+
     pub fn add(&mut self, items: &[Item]) {
         let mut seen = HashSet::new();
         for item in items {
@@ -258,12 +281,200 @@ impl Search {
         self.show();
         self.entry.grab_focus();
     }
-    /// Start a scoped term such as `file:` for the user to complete.
-    pub fn begin(&self, scope: &str) {
+    pub fn filters(&self, parent: &gtk::Button) {
         self.enclose(true);
-        self.entry.grab_focus();
-        self.entry.set_text(scope);
-        self.entry.set_position(-1);
+        let body = vbox(8);
+        body.add_css_class("filter-picker");
+        body.set_width_request(350);
+        let pop = gtk::Popover::builder()
+            .has_arrow(false)
+            .child(&body)
+            .build();
+        let head = hbox(6);
+        let title = label("Library filters", &["heading"]);
+        title.set_hexpand(true);
+        head.append(&title);
+        let reset = gtk::Button::with_label("Clear all");
+        reset.add_css_class("flat");
+        let (s, weak) = (self.clone(), pop.downgrade());
+        reset.connect_clicked(move |_| {
+            s.set_query("");
+            if let Some(p) = weak.upgrade() {
+                p.popdown();
+            }
+        });
+        head.append(&reset);
+        body.append(&head);
+        let choices = hbox(8);
+        choices.set_homogeneous(true);
+        for (prefix, names, values) in [
+            (
+                "type:",
+                ["All media", "Images", "GIFs", "Videos"],
+                ["", "image", "gif", "video"],
+            ),
+            (
+                "rating:",
+                ["All ratings", "Safe", "Questionable", "Explicit"],
+                ["", "s", "q", "e"],
+            ),
+        ] {
+            let choice = gtk::DropDown::from_strings(&names);
+            choice.update_property(&[gtk::accessible::Property::Label(if prefix == "type:" {
+                "Media type"
+            } else {
+                "Rating"
+            })]);
+            let active = self.tokens.borrow().iter().find_map(|t| {
+                let value = t.strip_prefix(prefix)?;
+                (1..4).find(|&i| value.starts_with(values[i]))
+            });
+            choice.set_selected(active.unwrap_or(0) as u32);
+            let s = self.clone();
+            choice.connect_selected_notify(move |d| {
+                let value = values[d.selected() as usize];
+                let mut tokens = s.tokens.borrow_mut();
+                tokens.retain(|t| !t.starts_with(prefix));
+                if !value.is_empty() {
+                    push(&mut tokens, format!("{prefix}{value}"));
+                }
+                drop(tokens);
+                s.show();
+            });
+            choices.append(&choice);
+        }
+        body.append(&choices);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let row = hbox(8);
+        let heading = label("Tags in your stash", &["heading"]);
+        heading.set_hexpand(true);
+        row.append(&heading);
+        let categories = gtk::DropDown::from_strings(&[
+            "All categories",
+            "Personal",
+            "Artist",
+            "Contributor",
+            "Character",
+            "Copyright",
+            "Species",
+            "General",
+            "Lore",
+            "Meta",
+            "Invalid",
+        ]);
+        categories.update_property(&[gtk::accessible::Property::Label("Tag category")]);
+        row.append(&categories);
+        body.append(&row);
+        let find = gtk::SearchEntry::builder()
+            .placeholder_text("Find part of a tag name")
+            .build();
+        find.update_property(&[gtk::accessible::Property::Label("Find tags in your stash")]);
+        body.append(&find);
+        let list = vbox(2);
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&list)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .height_request(194)
+            .build();
+        body.append(&scroll);
+        let (s, weak) = (self.clone(), categories.downgrade());
+        let update = move |entry: &gtk::SearchEntry| {
+            let Some(category) = weak.upgrade() else {
+                return;
+            };
+            let group = category
+                .selected()
+                .checked_sub(1)
+                .map(|i| GROUPS[i as usize]);
+            s.filter_tags(&list, &entry.text(), group);
+            scroll.vadjustment().set_value(0.);
+        };
+        update(&find);
+        let entry = find.downgrade();
+        let refresh = update.clone();
+        categories.connect_selected_notify(move |_| {
+            if let Some(e) = entry.upgrade() {
+                refresh(&e);
+            }
+        });
+        find.connect_search_changed(update);
+        let footer = hbox(6);
+        for (text, scope) in [("File name", "file:"), ("Post ID", "id:")] {
+            let button = gtk::Button::with_label(text);
+            let (s, weak) = (self.clone(), pop.downgrade());
+            button.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    p.popdown();
+                }
+                s.entry.grab_focus();
+                s.entry.set_text(scope);
+                s.entry.set_position(-1);
+            });
+            footer.append(&button);
+        }
+        let done = gtk::Button::with_label("Done");
+        done.set_hexpand(true);
+        done.set_halign(gtk::Align::End);
+        done.add_css_class("accent-button");
+        let weak = pop.downgrade();
+        done.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.popdown();
+            }
+        });
+        footer.append(&done);
+        body.append(&footer);
+        pop.set_parent(parent);
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+        find.grab_focus();
+    }
+
+    fn filter_tags(&self, list: &gtk::Box, text: &str, group: Option<&str>) {
+        clear(list);
+        let counts = self.counts.borrow();
+        for (name, known) in counts.discover(text, group) {
+            let row = hbox(6);
+            let include = gtk::ToggleButton::new();
+            let exclude = gtk::ToggleButton::new();
+            include.set_hexpand(true);
+            chip_class(&include, &known.group);
+            let line = hbox(6);
+            let tag = chip_label(name);
+            tag.set_hexpand(true);
+            line.append(&tag);
+            line.append(&label(&thousands(known.count), &["subtle"]));
+            line.append(&icon("plus"));
+            include.set_child(Some(&line));
+            set_icon(&exclude, "minus", &format!("Exclude {name}"));
+            let tip = format!("Include {name}");
+            include.set_tooltip_text(Some(&tip));
+            include.update_property(&[gtk::accessible::Property::Label(&tip)]);
+            for (button, other, sign) in [(&include, &exclude, ""), (&exclude, &include, "-")] {
+                let token = format!("{sign}tag:{name}");
+                button.set_active(self.tokens.borrow().contains(&token));
+                let (s, other) = (self.clone(), other.downgrade());
+                button.connect_clicked(move |b| {
+                    if b.is_active() {
+                        if let Some(other) = other.upgrade() {
+                            other.set_active(false);
+                        }
+                        push(&mut s.tokens.borrow_mut(), token.clone());
+                    } else {
+                        s.tokens.borrow_mut().retain(|t| t != &token);
+                    }
+                    s.show();
+                });
+                row.append(button);
+            }
+            list.append(&row);
+        }
+        if list.first_child().is_none() {
+            list.append(&label("No matching tags in your stash", &["subtle"]));
+        }
     }
     /// Turn typed words into chips. Without `all` the last word is unfinished.
     fn enclose(&self, all: bool) {
@@ -598,6 +809,27 @@ mod tests {
             &post
         ));
         assert!(!predicate("48")(&post));
+    }
+
+    #[test]
+    fn discovery_matches_parts_and_ranks_common_tags() {
+        let mut counts = Index::default();
+        counts.add(&[
+            item("a", &["red_dragon", "western_dragon"]),
+            item("b", &["western_dragon", "fox"]),
+        ]);
+        counts.adjust("artist", "dragonfall", 1);
+        let names = |text: &str, group| -> Vec<String> {
+            let found = counts.discover(text, group);
+            found.into_iter().map(|(name, _)| name.clone()).collect()
+        };
+        assert_eq!(
+            names("DRAG", None),
+            ["western_dragon", "dragonfall", "red_dragon"]
+        );
+        assert_eq!(names("dragon west", None), ["western_dragon"]);
+        assert_eq!(names("", Some("artist")), ["dragonfall"]);
+        assert!(names("wolf", None).is_empty());
     }
 
     #[test]

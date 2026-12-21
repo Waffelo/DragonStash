@@ -2,6 +2,7 @@ mod cache;
 mod embed;
 mod engine;
 mod grid;
+mod help;
 mod inspector;
 mod library;
 mod live;
@@ -568,7 +569,8 @@ impl Explorer {
         show("details_toggle", library || post);
         show(
             "size_box",
-            library && !viewing && !self.settings.borrow().list,
+            (library && !viewing && !self.settings.borrow().list)
+                || (site.is_some() && !post && self.online_grid_visible()),
         );
         show(
             "nav",
@@ -808,7 +810,7 @@ impl Explorer {
             let s = self.clone();
             Box::new(move || f(&s))
         };
-        vec![
+        let mut menu = vec![
             ("folder", "Open stash…".into(), act(Explorer::choose_stash)),
             ("plus", "Import files…".into(), act(Explorer::import)),
             (
@@ -816,16 +818,25 @@ impl Explorer {
                 "Save current search…".into(),
                 act(Explorer::new_search),
             ),
+        ];
+        if self.root.borrow().is_some() {
+            menu.push(("grid", "Stash statistics".into(), act(Explorer::statistics)));
+            menu.push((
+                "settings",
+                "Stash setup…".into(),
+                act(|s| s.go(Page::Setup)),
+            ));
+        }
+        menu.extend([
             ("fullscreen", "Fullscreen".into(), act(Explorer::fullscreen)),
             (
                 "settings",
-                "Shortcuts".into(),
-                act(|s| {
-                    s.go(Page::Preferences);
-                    s.show_preferences(5);
-                }),
+                "Shortcuts (F1)".into(),
+                act(Explorer::shortcut_help),
             ),
-        ]
+            ("info", "About DragonStash".into(), act(Explorer::about)),
+        ]);
+        menu
     }
     fn fullscreen(&self) {
         let w = self.get::<adw::ApplicationWindow>("window");
@@ -838,13 +849,20 @@ impl Explorer {
     /// Returns true when the key was used.
     fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> bool {
         let window = self.get::<adw::ApplicationWindow>("window");
+        if window.visible_dialog().is_some() {
+            return false;
+        }
+        if key == gdk::Key::F1 && mods.is_empty() {
+            self.shortcut_help();
+            return true;
+        }
         let typing = gtk::prelude::GtkWindowExt::focus(&window)
             .is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::TextView>());
         let control = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let viewing = self.viewer.borrow().clone();
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let key = if control { key.to_lower() } else { key };
-        if let Some(used) = self.online_key(key, control, typing) {
+        if let Some(used) = self.online_key(key, control, shift, typing) {
             return used;
         }
         let flip = |id: &str| {
@@ -892,6 +910,24 @@ impl Explorer {
             }
             gdk::Key::F10 => flip("details_toggle"),
             gdk::Key::F11 => self.fullscreen(),
+            gdk::Key::space
+                if matches!(self.page.get(), Page::Library(_))
+                    && viewing.is_none()
+                    && !typing
+                    && !mods.intersects(gtk::accelerator_get_default_mod_mask()) =>
+            {
+                let grid = self.get::<gtk::GridView>("grid");
+                if !grid.has_focus()
+                    && !gtk::prelude::GtkWindowExt::focus(&window)
+                        .is_some_and(|w| w.is_ancestor(&grid))
+                {
+                    return false;
+                }
+                let Some(at) = self.current() else {
+                    return false;
+                };
+                self.open_viewer(at);
+            }
             gdk::Key::w | gdk::Key::a | gdk::Key::s | gdk::Key::d
                 if matches!(self.page.get(), Page::Library(_))
                     && viewing.is_none()
@@ -927,8 +963,8 @@ impl Explorer {
                     gdk::Key::Up | gdk::Key::w => v.louder(5),
                     gdk::Key::Down | gdk::Key::s => v.louder(-5),
                     gdk::Key::m => v.mute(),
-                    gdk::Key::Left if shift => v.skip(-5.),
-                    gdk::Key::Right if shift => v.skip(5.),
+                    gdk::Key::Left | gdk::Key::a | gdk::Key::A if shift => v.skip(-5.),
+                    gdk::Key::Right | gdk::Key::d | gdk::Key::D if shift => v.skip(5.),
                     gdk::Key::Left | gdk::Key::a => v.step(-1),
                     gdk::Key::Right | gdk::Key::d => v.step(1),
                     gdk::Key::space => v.toggle(),
@@ -1097,39 +1133,7 @@ impl Explorer {
             .connect_clicked(move |_| s.go(Page::Sync));
         let s = self.clone();
         self.get::<gtk::Button>("filter_help")
-            .connect_clicked(move |b| {
-                let add = |text: &'static str, what: &str| -> Choice {
-                    let search = s.search.clone();
-                    (
-                        "filter",
-                        format!("{text}   {what}"),
-                        Box::new(move || {
-                            if text.ends_with(':') {
-                                search.begin(text);
-                            } else {
-                                search.add(text);
-                            }
-                        }),
-                    )
-                };
-                popup(
-                    b,
-                    vec![
-                        (
-                            "",
-                            "Combine with spaces, use - to exclude".into(),
-                            Box::new(|| {}),
-                        ),
-                        add("tag:", "exact tag"),
-                        add("file:", "part of a file name"),
-                        add("id:", "post ID"),
-                        add("type:image", ""),
-                        add("type:gif", ""),
-                        add("type:video", ""),
-                        add("rating:s", "safe, q or e"),
-                    ],
-                );
-            });
+            .connect_clicked(move |b| s.search.filters(b));
         let s = self.clone();
         self.get::<gtk::Button>("refresh")
             .connect_clicked(move |_| s.refresh());

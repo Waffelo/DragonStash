@@ -124,15 +124,14 @@ impl Settings {
             disk: p.disk,
             workers: p.workers,
             rows: p.rows,
-            neighbors: p.neighbors,
-            hover: p.hover,
-            hover_ms: p.hover_ms,
             progressive: p.progressive,
             adaptive: p.adaptive,
             idle: p.idle,
-            hardware: p.hardware,
             ..self.clone()
         }
+    }
+    pub fn profile_index(&self) -> Option<u32> {
+        (0..3).find(|&i| *self == self.with_profile(i))
     }
     pub fn disk_budget(&self) -> u64 {
         if self.disk_cache { self.disk } else { 0 }
@@ -323,6 +322,9 @@ impl Explorer {
         if old.is_none_or(|o| o.sort != s.sort) {
             self.resort();
         }
+        if old.is_none_or(|o| (o.tile, o.gap) != (s.tile, s.gap)) {
+            self.resize_online();
+        }
         if old.is_none_or(|o| o.tag_counts != s.tag_counts) {
             self.inspect();
         }
@@ -356,7 +358,7 @@ impl Explorer {
             confirm(
                 &s.get::<adw::ApplicationWindow>("window"),
                 "Restore defaults?",
-                "Your stash, accounts and personal tags are not affected.",
+                "This resets all preference tabs, including privacy and file naming. Your stash, accounts and personal tags are kept.",
                 "Restore",
                 move || {
                     a.configure(|c| {
@@ -382,12 +384,16 @@ impl Explorer {
         let stack = gtk::Stack::new();
         stack.set_vhomogeneous(false);
         page.append(&stack);
+        let disk_cache = toggle(
+            self.settings.borrow().disk_cache,
+            self.set(|c, v| c.disk_cache = v),
+        );
         let pages = [
             self.appearance(),
             self.storage(),
             self.playback(),
-            self.performance(),
-            self.privacy(),
+            self.performance(&disk_cache),
+            self.privacy(&disk_cache),
             shortcuts(),
         ];
         for (i, (button, child)) in buttons.iter().zip(pages).enumerate() {
@@ -732,16 +738,17 @@ impl Explorer {
         let (page, main, side) = columns();
         side.set_visible(false);
         let g = card(&main, "Viewer and playback");
+        let hover = toggle(c.hover, self.set(|c, v| c.hover = v));
         row(
             &g,
             "Muted hover previews",
             "Reduced motion also turns these off.",
-            &toggle(c.hover, self.set(|c, v| c.hover = v)),
+            &hover,
         );
-        row(
+        let delay = row(
             &g,
             "Hover delay (ms)",
-            "",
+            "How long to wait before playing a preview.",
             &number(
                 c.hover_ms as f64,
                 100.,
@@ -750,6 +757,10 @@ impl Explorer {
                 self.set(|c, v| c.hover_ms = v as u64),
             ),
         );
+        hover
+            .bind_property("active", &delay, "sensitive")
+            .sync_create()
+            .build();
         row(
             &g,
             "Prefer hardware decoding",
@@ -758,8 +769,8 @@ impl Explorer {
         );
         row(
             &g,
-            "Neighbor images",
-            "Decoded ahead in the viewer.",
+            "Preload nearby images",
+            "Set to 0 to load only the current image.",
             &number(
                 c.neighbors as f64,
                 0.,
@@ -771,26 +782,40 @@ impl Explorer {
         page
     }
 
-    fn performance(&self) -> gtk::ScrolledWindow {
+    fn profile_setting<T: 'static>(
+        &self,
+        profile: &gtk::DropDown,
+        apply: impl Fn(&mut Settings, T) + 'static,
+    ) -> Box<dyn Fn(T)> {
+        let profile = profile.clone();
+        let s = self.clone();
+        Box::new(move |value| {
+            s.configure(|c| apply(c, value));
+            let selected = s.settings.borrow().profile_index().unwrap_or(3);
+            profile.set_selected(selected);
+        })
+    }
+
+    fn performance(&self, disk_cache: &gtk::Switch) -> gtk::ScrolledWindow {
         let c = self.settings.borrow().clone();
         let (page, main, side) = columns();
-        let g = card(&main, "Profile");
-        let selected = (0..3).find(|&i| c == c.with_profile(i)).unwrap_or(3);
+        let g = card(&main, "Performance");
         let s = self.clone();
+        let profile = choice(
+            &["Power saver", "Balanced", "Performance", "Custom"],
+            c.profile_index().unwrap_or(3),
+            move |v| {
+                if v < 3 && s.settings.borrow().profile_index() != Some(v) {
+                    s.configure(|c| *c = c.with_profile(v));
+                    s.show_preferences(3);
+                }
+            },
+        );
         row(
             &g,
             "Profile",
-            "Budgets are ceilings and are never reserved in advance.",
-            &choice(
-                &["Power saver", "Balanced", "Performance", "Custom"],
-                selected,
-                move |v| {
-                    if v < 3 {
-                        s.configure(|c| *c = c.with_profile(v));
-                        s.show_preferences(3);
-                    }
-                },
-            ),
+            "Choose a preset or adjust the limits below.",
+            &profile,
         );
         let g = card(&main, "Cache limits");
         row(
@@ -802,7 +827,7 @@ impl Explorer {
                 0.,
                 2048.,
                 32.,
-                self.set(|c, v| c.ram = v as usize * MIB),
+                self.profile_setting(&profile, |c, v: f64| c.ram = v as usize * MIB),
             ),
         );
         row(
@@ -814,62 +839,72 @@ impl Explorer {
                 0.,
                 3072.,
                 64.,
-                self.set(|c, v| c.viewer_ram = v as usize * MIB),
+                self.profile_setting(&profile, |c, v: f64| c.viewer_ram = v as usize * MIB),
             ),
         );
-        row(
+        let disk = row(
             &g,
             "Disk (GiB)",
-            "",
+            "Requires “Keep thumbnails on disk” in Privacy.",
             &number(
                 (c.disk / GIB) as f64,
                 0.,
                 256.,
                 1.,
-                self.set(|c, v| c.disk = v as u64 * GIB),
+                self.profile_setting(&profile, |c, v: f64| c.disk = v as u64 * GIB),
             ),
         );
+        disk_cache
+            .bind_property("active", &disk, "sensitive")
+            .sync_create()
+            .build();
         row(
             &g,
             "Adapt to available memory",
             "",
-            &toggle(c.adaptive, self.set(|c, v| c.adaptive = v)),
+            &toggle(
+                c.adaptive,
+                self.profile_setting(&profile, |c, v| c.adaptive = v),
+            ),
         );
         let g = card(&main, "Loading");
         row(
             &g,
             "Progressive previews",
-            "",
-            &toggle(c.progressive, self.set(|c, v| c.progressive = v)),
+            "Show a quick preview while a sharper one loads.",
+            &toggle(
+                c.progressive,
+                self.profile_setting(&profile, |c, v| c.progressive = v),
+            ),
         );
         row(
             &g,
             "Generate previews when idle",
             "",
-            &toggle(c.idle, self.set(|c, v| c.idle = v)),
+            &toggle(c.idle, self.profile_setting(&profile, |c, v| c.idle = v)),
         );
         row(
             &g,
-            "Decode workers",
-            "",
+            "Parallel decoders",
+            "How many previews can load at once.",
             &number(
                 c.workers as f64,
                 1.,
                 8.,
                 1.,
-                self.set(|c, v| c.workers = v as usize),
+                self.profile_setting(&profile, |c, v: f64| c.workers = v as usize),
             ),
         );
         row(
             &g,
-            "Buffered rows",
-            "",
+            "Preload rows",
+            "Load extra rows for smoother scrolling.",
             &number(
                 c.rows as f64,
                 0.,
                 16.,
                 1.,
-                self.set(|c, v| c.rows = v as usize),
+                self.profile_setting(&profile, |c, v: f64| c.rows = v as usize),
             ),
         );
         side.append(&label("Thumbnail cache", &["section-title"]));
@@ -900,7 +935,7 @@ impl Explorer {
         page
     }
 
-    fn privacy(&self) -> gtk::ScrolledWindow {
+    fn privacy(&self, disk_cache: &gtk::Switch) -> gtk::ScrolledWindow {
         let c = self.settings.borrow().clone();
         let (page, main, side) = columns();
         side.set_visible(false);
@@ -926,7 +961,7 @@ impl Explorer {
             &g,
             "Keep thumbnails on disk",
             "Turning this off deletes the saved thumbnails.",
-            &toggle(c.disk_cache, self.set(|c, v| c.disk_cache = v)),
+            disk_cache,
         );
         row(
             &g,
@@ -1098,27 +1133,28 @@ impl Explorer {
     }
 }
 
-fn shortcuts() -> gtk::ScrolledWindow {
+pub(super) fn shortcuts() -> gtk::ScrolledWindow {
     let (page, main, side) = columns();
     side.set_visible(false);
     for (title, keys) in [
         (
             "Explorer",
             &[
-                ("Search", "Ctrl F"),
-                ("Open the viewer", "Enter"),
+                ("Keyboard shortcuts", "F1"),
+                ("Search", "Ctrl F or Ctrl L"),
+                ("Open the viewer", "Enter or Space"),
                 ("Move in the grid", "W A S D or arrow keys"),
                 ("Select several", "Ctrl or Shift click"),
                 ("Select everything shown", "Ctrl A"),
                 ("Import files", "Ctrl I"),
                 ("Open a stash", "Ctrl O"),
-                ("Refresh", "Ctrl R"),
+                ("Refresh", "Ctrl R or F5"),
                 ("Sync now", "Ctrl S"),
                 ("Copy image", "Ctrl C"),
                 ("Add to or remove from Favorites", "Ctrl D"),
                 ("Thumbnail size", "Ctrl + −, Ctrl 0"),
-                ("Library sidebar", "Ctrl B"),
-                ("Inspector", "Alt Enter"),
+                ("Library sidebar", "Ctrl B or F9"),
+                ("Inspector", "Alt Enter or F10"),
                 ("Preferences", "Ctrl ,"),
                 ("Close", "Ctrl W"),
             ][..],
@@ -1128,7 +1164,7 @@ fn shortcuts() -> gtk::ScrolledWindow {
             &[
                 ("Previous and next", "A / D or ← / →"),
                 ("Toggle playback", "Space or click"),
-                ("Skip 5 seconds", "Shift ← →"),
+                ("Skip 5 seconds", "Shift A / D or Shift ← / →"),
                 ("Volume up and down", "W / S or ↑ / ↓"),
                 ("Toggle mute", "M"),
                 ("Fit", "0"),
@@ -1167,9 +1203,17 @@ mod tests {
         let custom = Settings {
             accent: 3,
             tile: 120,
+            hover_ms: 750,
+            hardware: false,
+            neighbors: 0,
             ..Settings::default()
         };
         let saver = custom.with_profile(0);
+        assert_eq!(saver.profile_index(), Some(0));
+        assert_eq!(
+            (saver.hover, saver.hover_ms, saver.hardware, saver.neighbors),
+            (true, 750, false, 0)
+        );
         assert_eq!((saver.accent, saver.tile, saver.ram), (3, 120, 128 * MIB));
         assert!(!custom.css(true).contains("px,"));
     }

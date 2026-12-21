@@ -1,29 +1,43 @@
 # Handoff
 
-Updated 2026-12-20. Branch `feat/m5-m6-compact-ui`, not merged or pushed. No jobs running.
+Updated 2026-12-21. Branch `feat/m5-m6-compact-ui`, not merged or pushed.
 
 ## Start here
 
-- User wants low usage. No subagents (project permission denied). Keep replies short, scope reads and checks to one task. Never launch test windows on the desktop. Do not install Flatpak. Logo and mascot postponed; original placeholder restored, drafts archived.
+- Latest build: `./build/dragonstash`. Branding is committed as `7193f66`; the remaining browser, help, preferences and Flatpak work is checkpointed with this handoff. Keep the user's design exports and `temporary/` source artwork out of implementation commits.
+- Current direction: plan an extension API for adding buttons, actions and other features. The user requested planning, not implementation.
+- Waiting on the user, real e621: pool covers and sorting in Browse pools, then downloading a small pool and reading it in order (last M7 check).
+- Still open for M6: check whether the installed Flatpak is current before testing sandbox AVIF, keyring and file dialogs. Do not install anything. Main page, Flathub homepage and GitHub releases remain release tasks.
+- Full check used last session: `cargo fmt --check`, Clippy, unit tests, window test at 1× and `DRAGONSTASH_SCALE=2`, then `meson compile -C build`. Set `BLUEPRINT_COMPILER` for all of them, including Meson.
+
+- User wants low usage. No subagents (project permission denied). Keep replies short, scope reads and checks to one task. Never launch test windows on the desktop. Do not install Flatpak.
 - `./build/dragonstash` rebuilt. Explorer WASD, viewer A/D and W/S, Space, GIF autoplay, right-click fix, hover improvements, collapsible/reorderable sidebar, in-app View post and e621 grid/list landed. External icon still opens the website.
-- Next: ask what **Write tags into file** reports for a skipped video. MP4/WebM sync passed with generated files; user's specific failure not reproduced. See `docs/metadata.md`. Check hover smoothness with user. A nonfatal GTK focus warning remains; diagnostic `/tmp/opencode/gtk-gdb.log` if available.
+- Open issues: ask what **Write tags into file** reports for a skipped video. MP4/WebM sync passed with generated files; user's specific failure not reproduced. See `docs/metadata.md`. Check hover smoothness with user. A nonfatal GTK focus warning remains; diagnostic `/tmp/opencode/gtk-gdb.log` if available.
 - For UI use `.claude/skills/dragonstash-compact/SKILL.md` and Compact exports. Figma access unavailable last session. `design/current/` predates these fixes. Browser polish and live checks remain.
 
 ## State
 
 - M1 to M5 done. M6 features are in, release checks are not.
-- Earlier full suite: 58 unit tests and hidden 1×/2× windows passed. New video sync test passed separately. Latest WASD hidden window test, Clippy, formatting and Meson build passed.
+- M6: offline Flatpak compilation passed. Performance presets preserve playback choices. F1 opens shortcuts in place; main menu includes setup, About with copyable diagnostics, and local stash statistics. Space opens the focused library grid selection after WASD; Esc returns to it.
+- M7: Browse, Starred and pool contents use the library grid sizing and footer slider. Browse defaults to highest score over 24h, with a 2-week option. New searches clear the default age limit. Online videos have play/pause, seeking, time, mute and volume. Shift+A/D skip 5s in both viewers. Saved pools appear in the sidebar. Inspector links show original pool positions and open the pool at the selected file.
+- Browse pools is a square cover grid. Covers come from one extra batched request per page, using the first visible post among each pool's first three. Back returns to the same tile. Not tried on real e621 yet.
+- Browse and Browse pools share one sort menu (`ORDERS`), default Popular · 24 hours, plus Hot. e621 cannot sort pools by popularity, so `ranked_pools` searches `inpool:true` posts and lists their pools in that order, with the matching post as cover. Newest first uses the plain pool list (last updated). Pool name searches only work with Newest first, so the menu is disabled for them.
+- The search filter button opens a picker (`Search::filters`): media type, rating, and stash tags by category or partial name with include/exclude. It shows the 50 most common matches. All popovers are now flat with 3 px corners.
+- Pre-commit checks: formatting, Clippy, 60 unit tests (4 ignored), the full hidden window test at 1× and the About initial-position test at 2× passed. Earlier full 2× window runs also passed. Meson build passed before this checkpoint. Existing GTK focus warning persists.
+- Supplied branding is integrated: desktop/titlebar icons, state illustrations and the full logo in About and README. About starts at its logo, rather than scrolling to Copy diagnostics.
+- Slideshow remains deferred. M8 branding is implemented; M9 extension API planning is now requested.
 - `.claude/worktrees/m5-m6` belongs to an older session with no code changes. This branch replaces it.
 - `design/reference/Compact/` and two PNGs beside it are the user's untracked files. Left uncommitted on purpose.
 
 ## Design
 
-Branding is on hold. `design/ASTRA.md` is historical.
+Use Compact references and the supplied artwork in `data/branding/`.
+See `docs/branding.md`. `design/ASTRA.md` is historical.
 
 ## Next, in order
 
-1. **Flatpak.** Builds with `flatpak run org.flatpak.Builder --user --force-clean --disable-rofiles-fuse build-flatpak flatpak/io.github.dragonstash.DragonStash.json`. The window test passed inside the installed package. Test only installed builds, since GNOME's image loader fails without an app ID. Installed apps always keep their cache in `~/.var/app`. Still open: AVIF, the keyring and file dialogs in the sandbox, offline crate sources and a homepage for Flathub.
-2. **Live e621 browser.** Syncing is confirmed by the user. Browsing, votes, favorites, comments and pools are only tested against a stand-in. Let the user try each one, starting with browsing.
+1. **Flatpak.** Offline build passed with `--disable-download` and 292 cached crates. See README for build and source regeneration commands. The window test previously passed inside the installed package. Test only installed builds, since GNOME's image loader fails without an app ID. Installed apps always keep their cache in `~/.var/app`. Still open: AVIF, the keyring and file dialogs in the sandbox, and a homepage for Flathub.
+2. **Live e621 browser.** User confirmed syncing, browsing, search, popular filters, playback, votes, favorites and comments. Verify downloads and pool reading order with the user.
 3. **Manual pass.** The user confirmed restore, moves and panel dragging. A real screen reader is untested. The window test checks names and Tab access on pages, not in dialogs or popovers.
 4. **Slow disks** are unmeasured. `media_costs` in `smoke.rs` measures large images and long videos, see the plan's Progress entry.
 
@@ -31,17 +45,17 @@ Branding is on hold. `design/ASTRA.md` is historical.
 
 - **e621 pages** (`online.rs`, `remote.rs`): one API request per second, previews up to six at a time from the file server. An open post sharpens from preview to sample to original in its own lane and loads its neighbors afterwards. Previews and samples are kept in `dragonstash/online` (256 MiB) unless thumbnails on disk are off. Leaving a tile cancels its request. The account's blacklist is loaded first and nothing is shown without it. Downloads of posts that are not favorites use `favorites.wanted`. Favoriting only changes e621, the next sync downloads the file.
 - **Pools**: `pool_posts` keeps the reading order. `Explorer::reading` applies it to the grid and viewer.
-- **Mascot**: `widgets::mascot` draws every placeholder.
+- **Mascot**: `widgets::mascot` selects bundled state illustrations. `docs/branding.md` maps their uses.
 - **Live rows** (`live.rs`): new files join the grid during a sync. If the user is scrolled down or in the viewer they are held back behind a button. Reloads edit rows in place, so the view never jumps.
 - **Missing files**: every sync calls `restore_missing`, which queues lost files ahead of new favorites.
 - **Tags in files**: opt-in XMP for PNG, JPEG, WebP, GIF, MP4 and WebM up to 128 MiB. Writes after each verified download, then checks refreshed tags at sync end. Manual writes include imports. Progress counts checked files; first skip reason appears in status. Personal tags excluded.
 
 ## Known gaps
 
+- Pools cannot be searched by name and ranked by popularity at once, an e621 limit.
 - The e621 search has no tag suggestions. Blacklist lines with rarely used metatags are treated as plain tags.
 - No previews for stills over 128 MP or 128 MiB, or videos over 16 MP.
 - Transfers run one at a time. e621 downloads resume when the server confirms the byte range, offline-folder copies restart.
 - Schedules run only while the app is open.
 - All item metadata stays in memory, about 340 MiB at 100k files.
 - The Downloads list shows the first 200 rows.
-- Custom logo and icons are simple stand-ins for the ones in the mockups.

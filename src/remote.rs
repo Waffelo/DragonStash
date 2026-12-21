@@ -326,6 +326,34 @@ impl Online {
         }
         self.list("pools.json", &query).await
     }
+    /// Pools of the posts found by a search, best placed first. e621 cannot
+    /// sort pools by popularity itself. Posts come along as covers.
+    pub async fn ranked_pools(
+        &self,
+        order: &str,
+        page: u32,
+        hide: &Blacklist,
+    ) -> Result<(Vec<Listing>, Vec<Pool>)> {
+        let rows = self.posts(&format!("inpool:true {order}"), page).await?;
+        let mut ids: Vec<i64> = vec![];
+        for l in rows.iter().filter(|l| l.post.available() && !hide.hides(l)) {
+            for id in &l.pools {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+        let mut pools: Vec<Pool> = vec![];
+        for part in ids.chunks(100) {
+            let names: Vec<_> = part.iter().map(i64::to_string).collect();
+            let (names, limit) = (names.join(","), part.len().to_string());
+            let query = [("page", "1"), ("limit", &*limit), ("search[id]", &names)];
+            pools.extend(self.list::<Pool>("pools.json", &query).await?);
+        }
+        pools.retain(|p| ids.contains(&p.id));
+        pools.sort_by_key(|p| ids.iter().position(|id| *id == p.id));
+        Ok((rows, pools))
+    }
     pub async fn pool(&self, id: i64) -> Result<Pool> {
         let page = format!("{id}.json");
         let data = self.send(Method::GET, &["pools", &page], &[], &[]).await?;
@@ -617,7 +645,7 @@ impl Library {
 
 /// A small stand-in for e621. Returns its client and a log of requests.
 #[cfg(test)]
-pub fn mock() -> (Online, Arc<std::sync::Mutex<Vec<String>>>) {
+pub fn mock(movie: Vec<u8>) -> (Online, Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -661,10 +689,23 @@ pub fn mock() -> (Online, Arc<std::sync::Mutex<Vec<String>>>) {
             // Only the file server is asked without credentials.
             assert_eq!(signed, !line.contains(" /data/"), "{line}");
             let first = line.contains("page=1&");
-            let body = if line.contains(" /data/") {
+            let body = if line.contains(" /data/4.webm") {
+                movie.clone()
+            } else if line.contains(" /data/") {
                 png.clone()
+            } else if line.starts_with("GET /posts.json") && first && line.contains("14d") {
+                format!("[{}]", post(4, r#""movie""#).replace("4.png", "4.webm")).into()
             } else if line.starts_with("GET /posts.json") && line.contains("id%3A") {
                 format!("[{},{}]", post(1, r#""sky""#), post(2, r#""sea""#)).into()
+            } else if line.starts_with("GET /posts.json") && first && line.contains("inpool") {
+                let in_pools = |id, tags, pools: &str| post(id, tags).replace("[7]", pools);
+                format!(
+                    "[{},{},{}]",
+                    in_pools(3, r#""spider""#, "[9]"),
+                    in_pools(1, r#""sky""#, "[10,7]"),
+                    in_pools(2, r#""sea""#, "[7]")
+                )
+                .into()
             } else if line.starts_with("GET /posts.json") && first {
                 let hidden = post(3, r#""spider""#);
                 format!("[{},{},{hidden}]", post(1, r#""sky""#), post(2, r#""sea""#)).into()
@@ -675,7 +716,12 @@ pub fn mock() -> (Online, Arc<std::sync::Mutex<Vec<String>>>) {
             } else if line.starts_with("GET /comments.json") {
                 br#"[{"id":5,"creator_name":"friend","created_at":"2026-04-19T10:00:00","body":"[quote]Nice[/quote] one","score":2}]"#.to_vec()
             } else if line.starts_with("GET /pools.json") && first {
-                br#"[{"id":7,"name":"Moon_Comic","category":"series","post_ids":[2,1]}]"#.to_vec()
+                br#"[
+                    {"id":7,"name":"Moon_Comic","category":"series","post_ids":[2,1]},
+                    {"id":8,"name":"A_long_pool_name_that_wraps_across_multiple_lines","category":"collection","post_ids":[3,1]},
+                    {"id":9,"name":"Hidden_cover","category":"series","post_ids":[3]},
+                    {"id":10,"name":"Night_sky","category":"collection","post_ids":[1,2]}
+                ]"#.to_vec()
             } else if line.starts_with("GET /pools/7.json") {
                 br#"{"id":7,"name":"Moon_Comic","category":"series","post_ids":[2,1]}"#.to_vec()
             } else if line.starts_with("GET ") {
@@ -711,7 +757,7 @@ mod tests {
 
     #[tokio::test]
     async fn browsing_and_actions_use_the_documented_requests() -> Result<()> {
-        let (c, log) = mock();
+        let (c, log) = mock(vec![]);
         let rows = c.posts("sky order:score", 1).await?;
         assert_eq!(rows.len(), 3);
         assert_eq!((rows[0].up, rows[0].down, rows[0].size), (5, -1, (90, 60)));
@@ -721,6 +767,11 @@ mod tests {
         // A pool keeps its own order.
         let ids: Vec<_> = c.exact(&[2, 1]).await?.iter().map(|l| l.post.id).collect();
         assert_eq!(ids, [2, 1]);
+        // Pools follow their best post. Blacklisted posts do not count.
+        let (_, pools) = c.ranked_pools("order:hot", 1, &hide).await?;
+        assert_eq!(pools.iter().map(|p| p.id).collect::<Vec<_>>(), [10, 7]);
+        let (rows, pools) = c.ranked_pools("order:hot", 2, &hide).await?;
+        assert!(rows.is_empty() && pools.is_empty());
         assert_eq!(plain(&c.comments(1).await?[0].body), "Nice one");
         assert!(
             c.media("https://static1.e621.net/data/1.png", 9999, true)

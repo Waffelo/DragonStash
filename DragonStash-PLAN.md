@@ -84,7 +84,9 @@ Treat budgets as ceilings, never preallocate them. Reduce them on low-memory sys
 - [ ] **M6 — Organization and release.** Add multiple accounts, collections, saved searches, personal notes, privacy controls, backup/restore and optional reorganization. Validate portability, keyboard access, scaling, Flatpak permissions and performance before release.
 
 - [ ] **M7 — e621 browser and pools.** Browse, search and sort posts, the account's favorites and pools. Vote, favorite, comment and download to the stash. Read downloaded pools in order. Confirm each action once with the user's account before checking this off.
-- [ ] **M8 — Mascot and branding.** The user designs these with Astra. Every mascot spot goes through `widgets::mascot`.
+- [ ] **M8 — Final release tasks.** Supplied mascot and branding are integrated. Project main page, Flathub homepage link and GitHub releases remain. Every mascot spot goes through `widgets::mascot`.
+
+Post-release:
 - [ ] **M9 — Extensions.** A plugin system for adding features. Decide on isolation, permissions and a stable interface before writing code.
 
 ## Benchmark protocol
@@ -104,6 +106,41 @@ Measure p50/p95 preview and sharpening latency, frame times, dropped frames, cac
 | Idle CPU with no active jobs | under 1% |
 
 ## Progress
+
+### 2026-12-21 — Supplied branding and implementation checkpoint
+
+- Integrated desktop/titlebar icons and state illustrations. The full logo heads README and About; About opens at the image. Removed the duplicate titlebar icon.
+- Captured the outstanding browser, help, preferences and offline Flatpak packaging work. The generated source manifest matches all 292 registry crates in Cargo.lock.
+- Formatting, Clippy, 60 unit tests, the full hidden 1× window test and the About initial-position check at 2× passed. Release and live-provider acceptance checks remain open.
+
+### 2026-12-20 — Pool grid and filter picker
+
+- Browse pools shows square covers with name and post count. Hidden or missing covers use an icon. Opening a pool and going back keeps the place.
+- Browse pools has the same sort menu as Browse, and both gained Hot. Pools are ranked by their best placed post because e621 has no popularity order for pools.
+- The filter menu became a picker for media type, rating and stash tags, searchable by part of a name, with include and exclude. Popovers follow the Compact style. Unit tests and the 1× and 2× window tests passed.
+
+### 2026-12-20 — Live e621 checks
+
+User confirmed browsing, search, popular filters, playback, voting, favorites and comments. The library Inspector now links to saved pools at the selected post and shows its original position. Remaining M7 checks: downloading and reading saved pools in order.
+
+### 2026-12-20 — Keyboard follow-up
+
+- Space opens the selected library item after WASD; Esc keeps the selection. Shift+A/D seek by five seconds in local and e621 videos. The hidden window test passed, including typing spaces in search and seeking in both players.
+
+### 2026-12-20 — Browse and playback
+
+- Shared library grid sizing and footer slider. Browse defaults to score over 24 hours with a 2-week option; new searches clear the default age limit. Loading messages identify the feed.
+- Online video controls share the local transport. Hidden 1×/2× runs passed with a generated WebM served locally. Live e621 checks remain.
+
+### 2026-12-20 — Help and stash statistics
+
+- Main menu opens setup, local stash totals and About with copyable runtime versions. F1 shows shortcuts in place. Modal dialogs block background shortcuts.
+- 59 unit tests, hidden 1×/2× dialog and window tests, formatting, Clippy and Meson passed. Project links await a published URL.
+
+### 2026-12-20 — Preferences polish
+
+- Performance presets preserve playback choices. Manual tuning updates the preset label. Hover delay and disk limits follow their switches. Clarified loading controls and the scope of Restore defaults.
+- 59 unit tests, hidden 1×/2× window runs, formatting, Clippy and Meson passed. Existing GTK focus warning remains.
 
 Keep entries under 10 lines. Older entries live in docs/progress-archive.md.
 

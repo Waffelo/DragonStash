@@ -79,7 +79,7 @@ impl Section {
                 "Collections",
                 Some(("New collection", |s| s.new_collection(false))),
             ),
-            Self::Pools => ("Pools", None),
+            Self::Pools => ("Saved pools", None),
             Self::Searches => (
                 "Saved searches",
                 Some(("Save current search", Explorer::new_search)),
@@ -407,6 +407,9 @@ impl Explorer {
                     g.pools = pools;
                     drop(g);
                     s.build_nav();
+                    if matches!(s.page.get(), Page::Library(_)) {
+                        s.inspect();
+                    }
                 }
                 Err(e) => s.notice(&e),
             }

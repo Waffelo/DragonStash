@@ -5,16 +5,21 @@ use std::{path::Path, process::Command, time::Instant};
 /// Save the window when DRAGONSTASH_SCREENSHOTS names a folder.
 pub fn shot(s: &Explorer, name: &str) {
     audit(s, name);
+    snapshot(&s.get::<adw::ApplicationWindow>("window"), name);
+}
+
+fn snapshot(window: &impl IsA<gtk::Widget>, name: &str) {
     let Some(dir) = std::env::var_os("DRAGONSTASH_SCREENSHOTS") else {
         return;
     };
     pump(400, || false);
-    let window = s.get::<adw::ApplicationWindow>("window");
     let picture = gtk::Snapshot::new();
     let (w, h) = (window.width() as f64, window.height() as f64);
-    gtk::WidgetPaintable::new(Some(&window)).snapshot(&picture, w, h);
+    gtk::WidgetPaintable::new(Some(window)).snapshot(&picture, w, h);
     std::fs::create_dir_all(&dir).unwrap();
     window
+        .native()
+        .unwrap()
         .renderer()
         .unwrap()
         .render_texture(picture.to_node().unwrap(), None)
@@ -136,7 +141,7 @@ fn audit(s: &Explorer, page: &str) {
     println!("AUDIT {page}: {} tab stops", reached.len());
     gtk::prelude::GtkWindowExt::set_focus(&window, before.as_ref());
 }
-fn pump(ms: u128, busy: impl Fn() -> bool) {
+pub(super) fn pump(ms: u128, busy: impl Fn() -> bool) {
     let ctx = glib::MainContext::default();
     let (mut quiet, limit) = (Instant::now(), Instant::now());
     while quiet.elapsed().as_millis() < ms {
@@ -163,6 +168,35 @@ fn movie(path: &Path) {
         .arg(path)
         .status();
     assert!(status.unwrap().success());
+}
+
+#[test]
+#[ignore = "requires a graphical desktop"]
+fn about_branding() {
+    adw::init().unwrap();
+    let s = show(None);
+    s.about();
+    pump(500, || false);
+    let window = s.get::<adw::ApplicationWindow>("window");
+    snapshot(&window, "about-initial");
+    let dialog = window.visible_dialog().unwrap();
+    let toolbar = dialog
+        .child()
+        .unwrap()
+        .downcast::<adw::ToolbarView>()
+        .unwrap();
+    let page = toolbar
+        .content()
+        .unwrap()
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    assert_eq!(
+        page.vadjustment().value(),
+        0.,
+        "About should open at the logo"
+    );
+    dialog.force_close();
+    window.close();
 }
 
 #[test]
@@ -232,6 +266,15 @@ fn explorer_smoke() {
     s.go(Page::Setup);
     shot(&s, "setup-found");
     s.go(Page::Library(View::All));
+    for (name, open) in [
+        ("statistics", Explorer::statistics as fn(&Explorer)),
+        ("about", Explorer::about),
+    ] {
+        open(&s);
+        shot(&s, name);
+        window.visible_dialog().unwrap().force_close();
+        pump(300, || false);
+    }
     s.exercise_context_click(1);
     s.selection.select_item(2, true);
     let nav = s.get::<gtk::Box>("nav");
@@ -279,6 +322,34 @@ fn explorer_smoke() {
     assert!(entry.text().is_empty());
     shot(&s, "search");
     s.search.set_query("");
+    let filters = s.get::<gtk::Button>("filter_help");
+    filters.emit_clicked();
+    pump(200, || false);
+    let pop = filters.last_child().and_downcast::<gtk::Popover>().unwrap();
+    snapshot(&pop, "filters");
+    let mut widgets = vec![];
+    controls(pop.upcast_ref(), &mut widgets);
+    let find = widgets
+        .iter()
+        .find_map(|w| w.downcast_ref::<gtk::SearchEntry>())
+        .unwrap();
+    find.set_text("berf");
+    pump(400, || false);
+    find_button(pop.upcast_ref(), "Include emberfall")
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(s.search.query(), "tag:emberfall");
+    assert_eq!(s.filtered.n_items(), 1);
+    find_button(pop.upcast_ref(), "Exclude emberfall")
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(s.search.query(), "-tag:emberfall");
+    assert_eq!(s.filtered.n_items(), 299);
+    snapshot(&pop, "filters-excluded");
+    find_button(pop.upcast_ref(), "Clear all")
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(s.search.query(), "");
     wait();
     adj.set_value(900.);
     s.selection.select_item(20, true);
@@ -297,6 +368,12 @@ fn explorer_smoke() {
     s.open_viewer(2);
     wait();
     shot(&s, "viewer");
+    assert!(s.key(gdk::Key::F1, gdk::ModifierType::empty()));
+    shot(&s, "shortcut-help");
+    assert!(!s.key(gdk::Key::Right, gdk::ModifierType::empty()));
+    window.visible_dialog().unwrap().force_close();
+    pump(300, || false);
+    assert!(s.viewer.borrow().is_some());
     let none = gdk::ModifierType::empty();
     for key in [
         gdk::Key::Right,
@@ -322,8 +399,14 @@ fn explorer_smoke() {
         assert!(s.key(key, none));
         assert_eq!(s.current(), Some(at));
     }
+    wait();
+    assert!(s.key(gdk::Key::space, none));
+    assert!(s.viewer.borrow().is_some());
+    assert!(s.key(gdk::Key::Escape, none));
+    assert_eq!(s.current(), Some(3));
     s.get::<gtk::SearchEntry>("search").grab_focus();
     assert!(!s.key(gdk::Key::a, none));
+    assert!(!s.key(gdk::Key::space, none));
     assert_eq!(s.current(), Some(3));
     s.get::<gtk::GridView>("grid").grab_focus();
 
@@ -402,6 +485,11 @@ fn explorer_smoke() {
     pump(400, || false);
     let (at, _) = v.clock().unwrap();
     assert!((at - 0.6).abs() < 0.11, "paused seek landed at {at}");
+    assert!(s.key(gdk::Key::D, gdk::ModifierType::SHIFT_MASK));
+    assert!(v.clock().unwrap().0 > 0.9);
+    assert!(s.key(gdk::Key::A, gdk::ModifierType::SHIFT_MASK));
+    assert_eq!(v.clock().unwrap().0, 0.);
+    v.seek(0.6);
     v.set_volume(40, false);
     shot(&s, "player");
     let level = |w: &gtk::Widget| w.compute_bounds(&v.widget).unwrap();
@@ -473,7 +561,18 @@ fn pool_order(s: &Explorer, wait: &dyn Fn()) {
     let posts = order.clone();
     s.change_groups(async move |db| db.save_pool(7, "Moon Comic", &posts).await);
     wait();
-    s.go(Page::Library(View::Pool(7)));
+    s.go(Page::Library(View::All));
+    let at = (0..s.filtered.n_items())
+        .find(|&at| s.at(at).unwrap().post.is_some_and(|p| p.id == order[3]))
+        .unwrap();
+    s.selection.select_item(at, true);
+    wait();
+    shot(s, "pool-inspector");
+    find_button(&s.get("inspector"), "Open pool: Moon Comic (4 of 4)")
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(s.page.get(), Page::Library(View::Pool(7)));
+    assert_eq!(s.current(), Some(2));
     let shown: Vec<_> = (0..s.filtered.n_items())
         .map(|i| s.at(i).unwrap().post.unwrap().id)
         .collect();
@@ -488,7 +587,10 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
     s.go(Page::Online(Feed::Browse));
     wait();
     shot(s, "browse-empty");
-    let (client, log) = mock();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("online.webm");
+    movie(&path);
+    let (client, log) = mock(std::fs::read(path).unwrap());
     let mut account = library::accounts::Account {
         name: "e621:fixture".into(),
         remote: true,
@@ -510,19 +612,32 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
     until("GET /favorites.json?page=2");
     assert_eq!(s.online_rows(), 1);
     s.go(Page::Online(Feed::Browse));
-    until("GET /posts.json?tags=&page=2");
+    until("GET /posts.json?tags=age%3A%3C1d+order%3Ascore&page=2");
     until("GET /data/preview/2.jpg");
     assert_eq!(s.online_rows(), 2);
     shot(s, "browse");
+    let sizes = s.get::<gtk::Box>("size_box");
+    assert!(sizes.is_visible());
+    let original = s.settings.borrow().tile;
+    find_button(sizes.upcast_ref(), "Larger")
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(s.settings.borrow().tile, original + 12);
+    shot(s, "browse-larger");
+    assert!(s.key(gdk::Key::minus, gdk::ModifierType::CONTROL_MASK));
+    assert_eq!(s.settings.borrow().tile, original);
     let root = s.get::<gtk::Box>("online_page");
     find_button(root.upcast_ref(), "Post list")
         .unwrap()
         .emit_clicked();
     shot(s, "browse-list");
+    assert!(!sizes.is_visible());
     find_button(root.upcast_ref(), "Post grid")
         .unwrap()
         .emit_clicked();
+    assert!(sizes.is_visible());
     s.open_post_at(0);
+    assert!(!sizes.is_visible());
     until("GET /comments.json");
     // Small first, then sharper, each only once.
     until("GET /data/1.png");
@@ -555,6 +670,9 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
         let log = log.lock().unwrap();
         assert_eq!(log.iter().filter(|l| *l == url).count(), 1, "{url}");
     }
+    s.close_post();
+    s.exercise_post_controls();
+    shot(s, "online-player");
     s.view_stashed_post(1);
     pump(1000, || !s.online_chrome().is_some_and(|(open, _, _)| open));
     assert_eq!(s.online_chrome().unwrap().2, "#1");
@@ -563,8 +681,9 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
     shot(s, "browse-pool");
     assert_eq!(s.online_rows(), 2, "{:#?}", log.lock().unwrap());
     assert!(s.online_back());
-    until("GET /pools.json?page=2");
+    until("GET /posts.json?tags=inpool%3Atrue+age%3A%3C1d+order%3Ascore&page=2");
     shot(s, "pools");
+    s.exercise_pool_grid();
     s.groups.borrow_mut().accounts.retain(|a| !a.remote);
     s.forget_online();
     s.go(Page::Library(View::All));

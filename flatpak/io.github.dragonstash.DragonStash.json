@@ -25,10 +25,13 @@
       "builddir": true,
       "build-options": {
         "append-path": "/usr/lib/sdk/rust-stable/bin",
-        "build-args": ["--share=network"],
-        "env": { "CARGO_HOME": "/run/build/dragonstash/cargo-home" }
+        "env": {
+          "CARGO_HOME": "/run/build/dragonstash/cargo",
+          "CARGO_NET_OFFLINE": "true"
+        }
       },
       "sources": [
+        "cargo-sources.json",
         { "type": "file", "path": "../meson.build" },
         { "type": "file", "path": "../Cargo.toml" },
         { "type": "file", "path": "../Cargo.lock" },

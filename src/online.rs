@@ -17,7 +17,18 @@ pub enum Feed {
     Favorites,
     Pools,
 }
-const ORDERS: [&str; 4] = ["", "order:score", "order:favcount", "order:random"];
+/// Pools without an order are listed by their last change. e621 cannot sort
+/// them any other way that fits, so the rest rank pools by their posts.
+const ORDERS: [(&str, &str); 7] = [
+    ("Newest first", ""),
+    ("Highest score", "order:score"),
+    ("Most favorites", "order:favcount"),
+    ("Random", "order:random"),
+    ("Popular · 24 hours", "age:<1d order:score"),
+    ("Popular · 2 weeks", "age:<14d order:score"),
+    ("Hot", "order:hot"),
+];
+const POPULAR: u32 = 4;
 /// Larger videos should be downloaded instead of played here.
 const PLAY_LIMIT: usize = 200 << 20;
 
@@ -90,6 +101,11 @@ fn stages(l: &Listing) -> Vec<Stage> {
 /// Room on disk for previews and samples.
 const DISK: u64 = 256 << 20;
 
+struct PoolTile {
+    pool: Pool,
+    cover: Option<Listing>,
+}
+
 struct Browser {
     feed: Feed,
     account: String,
@@ -101,7 +117,7 @@ struct Browser {
     count: gtk::Label,
     save_pool: gtk::Button,
     grid: gtk::GridView,
-    tile_height: gtk::Adjustment,
+    tile_size: gtk::Adjustment,
     stack: gtk::Stack,
     store: gio::ListStore,
     scroll: gtk::ScrolledWindow,
@@ -109,7 +125,11 @@ struct Browser {
     message: gtk::Label,
     mascot: gtk::Image,
     action: gtk::Button,
-    pools: gtk::Box,
+    pools: gio::ListStore,
+    pool_grid: gtk::GridView,
+    pool_size: gtk::Adjustment,
+    pool_scroll: gtk::ScrolledWindow,
+    pool_return: Cell<Option<(u32, bool, u32)>>,
     detail: gtk::Box,
     pool: RefCell<Option<Pool>>,
     page: Cell<u32>,
@@ -127,6 +147,7 @@ struct Detail {
     side: gtk::Box,
     picture: gtk::Picture,
     play: gtk::Button,
+    controls: Option<viewer::Transport>,
     player: Option<viewer::Hover>,
     /// Keeps the played file until the post is closed.
     _file: Option<tempfile::NamedTempFile>,
@@ -179,6 +200,20 @@ impl Feed {
     }
 }
 impl Browser {
+    fn loading_text(&self) -> &'static str {
+        match self.feed {
+            Feed::Pools if self.pool.borrow().is_some() => "Loading posts in this pool…",
+            Feed::Pools => "Finding pools on e621…",
+            Feed::Favorites => "Loading your e621 favorites…",
+            Feed::Browse if !self.query.borrow().is_empty() => "Searching e621…",
+            Feed::Browse => match self.order.selected() {
+                POPULAR => "Loading popular posts from the last 24 hours…",
+                5 => "Loading popular posts from the last 2 weeks…",
+                _ => "Loading posts from e621…",
+            },
+        }
+    }
+
     fn set_status(&self, text: &str) {
         self.status.replace(text.into());
     }
@@ -211,6 +246,9 @@ impl Explorer {
             return String::new();
         };
         if let Some(d) = b.open.borrow().as_ref() {
+            if !d.play.is_sensitive() {
+                return "Loading media…".into();
+            }
             let of = thousands(b.store.n_items() as usize);
             return format!("{} of {of}", thousands(d.at as usize + 1));
         }
@@ -228,7 +266,19 @@ impl Explorer {
             self.close_post();
         } else {
             self.close_pool(&b);
-            self.online_more(&b, true);
+            if let Some((page, end, at)) = b.pool_return.take() {
+                b.serial.set(b.serial.get() + 1);
+                b.busy.set(false);
+                b.page.set(page);
+                b.end.set(end);
+                b.store.remove_all();
+                b.title.set_label(&b.name());
+                self.show_pool_grid(&b);
+                b.pool_grid.scroll_to(at, gtk::ListScrollFlags::FOCUS, None);
+                self.chrome();
+            } else {
+                self.online_more(&b, true);
+            }
         }
         true
     }
@@ -254,27 +304,50 @@ impl Explorer {
         let s = self.clone();
         entry.connect_activate(move |e| {
             if let Some(b) = s.browser() {
-                b.query.replace(e.text().trim().to_owned());
-                s.close_pool(&b);
-                s.online_more(&b, true);
+                s.submit_online(&b, e.text().trim());
             }
         });
     }
-    fn fit_online(&self, b: &Browser) {
-        if b.grid.has_css_class("rows") {
-            return;
+    fn submit_online(&self, b: &Rc<Browser>, query: &str) {
+        self.close_pool(b);
+        let previous = b.query.replace(query.to_owned());
+        if b.feed == Feed::Pools {
+            // Only the plain pool list can be searched by name.
+            b.order.set_sensitive(query.is_empty());
+            b.order.set_tooltip_text(Some(if query.is_empty() {
+                "Sort order"
+            } else {
+                "Name searches show the newest pools first"
+            }));
         }
-        let c = self.settings.borrow();
-        let width = b.scroll.width() - 14;
-        if width <= 0 {
-            return;
+        // A new search should find older posts too, particularly direct ID lookups.
+        if b.feed != Feed::Favorites && previous != query {
+            let current = b.order.selected();
+            let next = if query.is_empty() {
+                POPULAR
+            } else if current >= POPULAR || b.feed == Feed::Pools {
+                0
+            } else {
+                current
+            };
+            if next != current {
+                b.order.set_selected(next); // The order handler starts the request.
+                return;
+            }
         }
-        let n = (width / (c.tile + c.gap)).clamp(1, 40) as u32;
-        // GridView divides leftover width among columns. Match that width
-        // vertically without replacing the factory or restarting loads.
-        b.tile_height.set_value((width / n as i32 - c.gap) as f64);
-        if b.grid.max_columns() != n {
-            b.grid.set_max_columns(n);
+        self.online_more(b, true);
+    }
+    pub fn online_grid_visible(&self) -> bool {
+        self.browser().is_some_and(|b| {
+            !b.grid.has_css_class("rows") || (b.feed == Feed::Pools && b.pool.borrow().is_none())
+        })
+    }
+
+    pub fn resize_online(&self) {
+        if let Some(b) = self.browser() {
+            b.tile_size.set_value(self.settings.borrow().tile as f64);
+            self.fit_grid(&b.grid, &b.scroll);
+            self.resize_browser_grid(&b, true);
         }
     }
     fn remote_account(&self) -> Option<Account> {
@@ -369,28 +442,38 @@ impl Explorer {
         save_pool.set_visible(false);
         head.append(&save_pool);
         let sort = icon("sort");
-        sort.set_visible(feed != Feed::Pools);
         head.append(&sort);
-        let order = gtk::DropDown::from_strings(&[
-            "Newest first",
-            "Highest score",
-            "Most favorites",
-            "Random",
-        ]);
+        let names = ORDERS.map(|(name, _)| name);
+        let order = gtk::DropDown::from_strings(match feed {
+            Feed::Favorites => &names[..POPULAR as usize],
+            Feed::Browse | Feed::Pools => &names,
+        });
+        if feed != Feed::Favorites {
+            order.set_selected(POPULAR);
+        }
         order.set_width_request(130);
         order.set_valign(gtk::Align::Center);
         order.set_tooltip_text(Some("Sort order"));
         order.update_property(&[gtk::accessible::Property::Label("Sort order")]);
-        order.set_visible(feed != Feed::Pools);
+        if feed == Feed::Pools {
+            // An open pool keeps its reading order.
+            for control in [sort.upcast_ref::<gtk::Widget>(), order.upcast_ref()] {
+                save_pool
+                    .bind_property("visible", control, "visible")
+                    .sync_create()
+                    .invert_boolean()
+                    .build();
+            }
+        }
         head.append(&order);
         root.append(&head);
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let tile_height =
+        let tile_size =
             gtk::Adjustment::new(self.settings.borrow().tile as f64, 1., 2048., 1., 1., 0.);
         let grid = gtk::GridView::builder()
             .model(&gtk::NoSelection::new(Some(store.clone())))
-            .factory(&self.online_factory(Some(&tile_height)))
+            .factory(&self.online_factory(Some(&tile_size), false))
             .min_columns(1)
             .max_columns(8)
             .single_click_activate(true)
@@ -434,14 +517,19 @@ impl Explorer {
         action.add_css_class("accent-button");
         action.set_halign(gtk::Align::Center);
         empty.append(&action);
-        let pools = vbox(0);
-        pools.add_css_class("settings");
-        pools.set_valign(gtk::Align::Start);
-        let pool_body = vbox(0);
-        pool_body.add_css_class("pool-list");
-        pool_body.append(&pools);
-        let pool_page = gtk::ScrolledWindow::builder()
-            .child(&pool_body)
+        let pools = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let pool_size = gtk::Adjustment::new(tile_size.value(), 1., 2048., 1., 1., 0.);
+        let pool_grid = gtk::GridView::builder()
+            .model(&gtk::NoSelection::new(Some(pools.clone())))
+            .factory(&self.online_factory(Some(&pool_size), true))
+            .min_columns(1)
+            .max_columns(8)
+            .single_click_activate(true)
+            .tab_behavior(gtk::ListTabBehavior::Item)
+            .build();
+        pool_grid.update_property(&[gtk::accessible::Property::Label("Pools on e621")]);
+        let pool_scroll = gtk::ScrolledWindow::builder()
+            .child(&pool_grid)
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
@@ -451,7 +539,7 @@ impl Explorer {
         stack.set_hhomogeneous(false);
         stack.add_named(&scroll, Some("posts"));
         stack.add_named(&empty, Some("message"));
-        stack.add_named(&pool_page, Some("pools"));
+        stack.add_named(&pool_scroll, Some("pools"));
         stack.add_named(&detail, Some("detail"));
         root.append(&stack);
 
@@ -465,15 +553,19 @@ impl Explorer {
             count,
             save_pool: save_pool.clone(),
             grid: grid.clone(),
-            tile_height,
+            tile_size,
             stack,
             store,
-            scroll: scroll.clone(),
+            scroll,
             status: Default::default(),
             message,
             mascot,
             action: action.clone(),
             pools,
+            pool_grid,
+            pool_size,
+            pool_scroll,
+            pool_return: Cell::new(None),
             detail,
             pool: Default::default(),
             page: Default::default(),
@@ -490,13 +582,14 @@ impl Explorer {
             let list = button.is_active();
             if list {
                 b.grid.add_css_class("rows");
-                b.grid.set_max_columns(1);
             } else {
                 b.grid.remove_css_class("rows");
-                s.fit_online(&b);
             }
-            b.grid
-                .set_factory(Some(&s.online_factory((!list).then_some(&b.tile_height))));
+            s.fit_grid(&b.grid, &b.scroll);
+            b.grid.set_factory(Some(
+                &s.online_factory((!list).then_some(&b.tile_size), false),
+            ));
+            s.chrome();
         });
         let again = {
             let (s, weak) = (self.clone(), Rc::downgrade(&b));
@@ -526,27 +619,58 @@ impl Explorer {
             }
         });
         let (s, weak) = (self.clone(), Rc::downgrade(&b));
-        scroll.hadjustment().connect_changed(move |_| {
-            if let Some(b) = weak.upgrade() {
-                s.fit_online(&b);
-            }
+        b.pool_grid.connect_activate(move |_, at| {
+            let Some(b) = weak.upgrade() else { return };
+            let Some(item) = b.pools.item(at).and_downcast::<glib::BoxedAnyObject>() else {
+                return;
+            };
+            b.pool_return.set(Some((b.page.get(), b.end.get(), at)));
+            s.open_pool(&b, item.borrow::<PoolTile>().pool.clone());
         });
-        let adj = scroll.vadjustment();
-        for signal in ["value-changed", "changed"] {
+        for pools in [false, true] {
+            let scroll = if pools { &b.pool_scroll } else { &b.scroll };
             let (s, weak) = (self.clone(), Rc::downgrade(&b));
-            adj.connect_local(signal, false, move |_| {
+            scroll.hadjustment().connect_changed(move |_| {
                 if let Some(b) = weak.upgrade() {
-                    s.fit_online(&b);
-                    let a = b.scroll.vadjustment();
-                    let near = a.value() + a.page_size() * 2. > a.upper();
-                    if near && b.store.n_items() > 0 && b.scroll.is_mapped() {
-                        s.online_more(&b, false);
-                    }
+                    s.resize_browser_grid(&b, pools);
                 }
-                None
             });
+            let adj = scroll.vadjustment();
+            for signal in ["value-changed", "changed"] {
+                let (s, weak) = (self.clone(), Rc::downgrade(&b));
+                adj.connect_local(signal, false, move |_| {
+                    if let Some(b) = weak.upgrade() {
+                        s.resize_browser_grid(&b, pools);
+                        let pane = if pools { &b.pool_scroll } else { &b.scroll };
+                        let a = pane.vadjustment();
+                        let near = a.value() + a.page_size() * 2. > a.upper();
+                        let store = if pools { &b.pools } else { &b.store };
+                        if near
+                            && store.n_items() > 0
+                            && pane.is_mapped()
+                            && pools == (b.feed == Feed::Pools && b.pool.borrow().is_none())
+                        {
+                            s.online_more(&b, false);
+                        }
+                    }
+                    None
+                });
+            }
         }
         b
+    }
+    fn resize_browser_grid(&self, b: &Browser, pools: bool) {
+        if pools {
+            self.fit_grid(&b.pool_grid, &b.pool_scroll);
+            // GridView spreads spare horizontal space across the columns.
+            let width = b.pool_scroll.width() - 14;
+            if width > 0 {
+                let edge = width / b.pool_grid.max_columns() as i32 - self.settings.borrow().gap;
+                b.pool_size.set_value(edge as f64);
+            }
+        } else {
+            self.fit_grid(&b.grid, &b.scroll);
+        }
     }
     fn online_message(&self, b: &Browser, text: &str, action: &str, pose: Pose) {
         set_mascot(&b.mascot, pose);
@@ -567,18 +691,25 @@ impl Explorer {
             b.busy.set(false);
             b.hidden.set(0);
             b.store.remove_all();
-            clear(&b.pools);
+            if b.pool.borrow().is_none() {
+                b.pool_return.take();
+                b.pools.remove_all();
+            }
             b.count.set_label("");
             b.title.set_label(&b.name());
             b.save_pool.set_visible(b.pool.borrow().is_some());
             self.chrome();
-            self.online_message(b, "Loading…", "", Pose::Searching);
+            self.online_message(b, b.loading_text(), "", Pose::Searching);
         }
         if b.busy.get() || b.end.get() {
             return;
         }
         b.busy.set(true);
-        b.set_status("Loading…");
+        b.set_status(if fresh {
+            b.loading_text()
+        } else {
+            "Loading more…"
+        });
         self.show_status();
         let (s, b, serial) = (self.clone(), b.clone(), b.serial.get());
         glib::spawn_future_local(async move {
@@ -592,16 +723,38 @@ impl Explorer {
             let pool = b.pool.borrow().clone();
             let listing_pools = b.feed == Feed::Pools && pool.is_none();
             if !listing_pools && pool.is_none() {
-                let order = ORDERS[(b.order.selected() as usize).min(3)];
+                let order = ORDERS[b.order.selected() as usize].1;
                 text = format!("{text} {order}").trim().to_owned();
             }
             let client = s.online().await;
             let feed = b.feed;
             let result = match client {
                 Err(e) => Err(e),
-                Ok(c) if listing_pools => engine::net(async move { c.pools(&text, page).await })
+                Ok(c) if listing_pools => {
+                    let order = ORDERS[b.order.selected() as usize].1;
+                    let hide = s.site.blacklist.borrow().clone();
+                    engine::net(async move {
+                        if !order.is_empty() {
+                            return c.ranked_pools(order, page, &hide).await;
+                        }
+                        let pools = c.pools(&text, page).await?;
+                        // One batch per page, prioritizing the first post of each pool.
+                        let mut ids = Vec::new();
+                        for index in 0..3 {
+                            for p in &pools {
+                                if ids.len() < PAGE
+                                    && let Some(&id) = p.post_ids.get(index)
+                                    && !ids.contains(&id)
+                                {
+                                    ids.push(id);
+                                }
+                            }
+                        }
+                        let covers = c.exact(&ids).await.unwrap_or_default();
+                        Ok((covers, pools))
+                    })
                     .await
-                    .map(|p| (vec![], p)),
+                }
                 Ok(c) => {
                     engine::net(async move {
                         let rows = match (pool, feed) {
@@ -658,8 +811,40 @@ impl Explorer {
             None => rows.is_empty() && pools.is_empty(),
         };
         b.end.set(end);
-        for p in &pools {
-            b.pools.append(&self.pool_row(b, p));
+        if b.feed == Feed::Pools && b.pool.borrow().is_none() {
+            let hide = self.site.blacklist.borrow();
+            let covers: HashMap<_, _> = rows
+                .into_iter()
+                .filter(|l| {
+                    !hide.hides(l)
+                        && l.post.available()
+                        && (l.preview.is_some() || l.sample.is_some())
+                })
+                .map(|l| (l.post.id(), l))
+                .collect();
+            drop(hide);
+            let mut known: HashSet<i64> = (0..b.pools.n_items())
+                .filter_map(|i| b.pools.item(i).and_downcast::<glib::BoxedAnyObject>())
+                .map(|o| o.borrow::<PoolTile>().pool.id)
+                .collect();
+            let tiles: Vec<_> = pools
+                .into_iter()
+                .filter(|pool| known.insert(pool.id))
+                .map(|pool| {
+                    let cover = pool.post_ids.iter().find_map(|id| covers.get(id)).cloned();
+                    glib::BoxedAnyObject::new(PoolTile { pool, cover })
+                })
+                .collect();
+            b.pools.extend_from_slice(&tiles);
+            if tiles.is_empty() && !end && !b.page.get().is_multiple_of(5) {
+                // Popular posts often share pools already shown, so look further.
+                self.online_more(b, false);
+            } else if b.pools.n_items() == 0 {
+                self.online_message(b, "No pools found", "", Pose::Waiting);
+            } else {
+                self.show_pool_grid(b);
+            }
+            return;
         }
         let mut known: HashSet<i64> = (0..b.store.n_items())
             .filter_map(|i| row_at(&b.store, i))
@@ -681,33 +866,17 @@ impl Explorer {
             n => format!("   ·   {} hidden by your e621 blacklist", thousands(n)),
         };
         let n = b.store.n_items() as usize;
-        let listing = b.pools.first_child().is_some() && b.pool.borrow().is_none();
-        if listing {
-            let n = b.pools.observe_children().n_items() as usize;
-            b.count.set_label(&format!(
-                "{} pool{}",
-                thousands(n),
-                if n == 1 { "" } else { "s" }
-            ));
-            b.set_status("");
-        } else {
-            b.count.set_label(&format!(
-                "{} post{}",
-                thousands(n),
-                if n == 1 { "" } else { "s" }
-            ));
-            b.set_status(hidden.trim_start_matches([' ', '·']));
-        }
+        b.count.set_label(&format!(
+            "{} post{}",
+            thousands(n),
+            if n == 1 { "" } else { "s" }
+        ));
+        b.set_status(hidden.trim_start_matches([' ', '·']));
         self.show_status();
         if b.open.borrow().is_some() {
             return;
         }
-        if listing {
-            b.stack.set_visible_child_name("pools");
-            if !end && b.page.get() < 2 {
-                self.online_more(b, false);
-            }
-        } else if n > 0 {
+        if n > 0 {
             b.stack.set_visible_child_name("posts");
         } else if !end && b.page.get() < 5 {
             // A page can be hidden completely, so look a little further.
@@ -717,28 +886,55 @@ impl Explorer {
         }
     }
 
-    fn online_factory(&self, height: Option<&gtk::Adjustment>) -> gtk::SignalListItemFactory {
-        let list = height.is_none();
-        let height = height.cloned();
-        let tile = if list {
-            56
-        } else {
-            self.settings.borrow().tile
-        };
+    fn online_factory(
+        &self,
+        size: Option<&gtk::Adjustment>,
+        pools: bool,
+    ) -> gtk::SignalListItemFactory {
+        let list = size.is_none();
+        let size = size.cloned();
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(move |_, obj| {
             let frame = gtk::Overlay::new();
-            frame.set_size_request(tile, tile);
-            if let Some(height) = &height {
-                height
-                    .bind_property("value", &frame, "height-request")
-                    .sync_create()
-                    .build();
+            if let Some(size) = &size {
+                // Keep the loaded pictures bound while dragging the footer slider.
+                for property in ["width-request", "height-request"] {
+                    size.bind_property("value", &frame, property)
+                        .sync_create()
+                        .build();
+                }
+            } else {
+                frame.set_size_request(44, 44);
             }
             frame.set_overflow(gtk::Overflow::Hidden);
             let picture = gtk::Picture::new();
             picture.set_content_fit(gtk::ContentFit::Cover);
             frame.add_overlay(&picture);
+            let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            if pools {
+                let fallback = icon("list");
+                fallback.set_pixel_size(32);
+                fallback.set_halign(gtk::Align::Center);
+                fallback.set_valign(gtk::Align::Center);
+                fallback.set_margin_bottom(42);
+                fallback.add_css_class("subtle");
+                frame.add_overlay(&fallback);
+                let caption = vbox(2);
+                caption.add_css_class("pool-caption");
+                caption.set_valign(gtk::Align::End);
+                let name = label("", &["heading"]);
+                name.set_wrap(true);
+                name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                name.set_lines(2);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                caption.append(&name);
+                let info = label("", &["pool-info"]);
+                info.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                caption.append(&info);
+                frame.add_overlay(&caption);
+                li.set_child(Some(&frame));
+                return;
+            }
             let badge = label("", &["duration"]);
             badge.set_halign(gtk::Align::End);
             badge.set_valign(gtk::Align::End);
@@ -747,7 +943,6 @@ impl Explorer {
             state.set_halign(gtk::Align::Start);
             state.set_valign(gtk::Align::Start);
             frame.add_overlay(&state);
-            let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
             if list {
                 let row = hbox(12);
                 row.add_css_class("file-row");
@@ -775,7 +970,6 @@ impl Explorer {
         factory.connect_bind(move |_, obj| {
             let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let o = li.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
-            let l = o.borrow::<Listing>();
             let child = li.child().unwrap();
             let frame = if list {
                 child.first_child().unwrap()
@@ -783,6 +977,32 @@ impl Explorer {
                 child.clone()
             };
             let picture: gtk::Picture = frame.first_child().and_downcast().unwrap();
+            if pools {
+                let tile = o.borrow::<PoolTile>();
+                let p = &tile.pool;
+                let caption = frame.last_child().unwrap();
+                let title: gtk::Label = caption.first_child().and_downcast().unwrap();
+                let info: gtk::Label = caption.last_child().and_downcast().unwrap();
+                let n = p.post_ids.len();
+                let mut facts = format!("{} post{}", thousands(n), if n == 1 { "" } else { "s" });
+                if !p.category.is_empty() {
+                    facts.push_str(&format!("   ·   {}", p.category));
+                }
+                title.set_label(&p.title());
+                info.set_label(&facts);
+                let tip = format!("{} — {facts}", p.title());
+                frame.set_tooltip_text(Some(&tip));
+                li.set_accessible_label(&tip);
+                picture
+                    .next_sibling()
+                    .unwrap()
+                    .set_visible(tile.cover.is_none());
+                if let Some(l) = &tile.cover {
+                    s.online_picture(stages(l), l.post.rating(), &picture, false, vec![]);
+                }
+                return;
+            }
+            let l = o.borrow::<Listing>();
             let badge: gtk::Label = picture.next_sibling().and_downcast().unwrap();
             let state: gtk::Label = if list {
                 let info = frame.next_sibling().unwrap();
@@ -978,23 +1198,19 @@ impl Explorer {
         });
     }
 
-    fn pool_row(&self, b: &Rc<Browser>, p: &Pool) -> gtk::Box {
-        let open = button("Open");
-        let (s, weak, pool) = (self.clone(), Rc::downgrade(b), p.clone());
-        open.connect_clicked(move |_| {
-            if let Some(b) = weak.upgrade() {
-                s.open_pool(&b, pool.clone());
-            }
-        });
-        let list = vbox(0);
-        let about = format!("{} posts   ·   {}", thousands(p.post_ids.len()), p.category);
-        let r = row(&list, &p.title(), &about, &open);
-        open.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Open {}",
-            p.title()
-        ))]);
-        list.remove(&r);
-        r
+    fn show_pool_grid(&self, b: &Rc<Browser>) {
+        let n = b.pools.n_items() as usize;
+        b.count.set_label(&format!(
+            "{} pool{}",
+            thousands(n),
+            if n == 1 { "" } else { "s" }
+        ));
+        b.set_status("");
+        b.stack.set_visible_child_name("pools");
+        self.show_status();
+        if !b.end.get() && b.page.get() == 1 && n < PAGE {
+            self.online_more(b, false);
+        }
     }
     fn open_pool(&self, b: &Rc<Browser>, pool: Pool) {
         b.pool.replace(Some(pool));
@@ -1006,7 +1222,7 @@ impl Explorer {
             &self.get::<adw::ApplicationWindow>("window"),
             &format!("Download “{}”?", p.title()),
             &format!(
-                "{} posts are added to your stash and can be read in order under Pools.",
+                "{} posts are added to your stash and can be read in order under Saved pools.",
                 thousands(p.post_ids.len())
             ),
             "Download",
@@ -1191,6 +1407,18 @@ impl Explorer {
             over.add_overlay(&step);
         }
         left.append(&over);
+        let controls = (kind == library::Kind::Video).then(|| {
+            let controls = self.post_controls(&b);
+            left.append(&controls.bar);
+            controls
+        });
+        if kind != library::Kind::Image {
+            let click = gtk::GestureClick::new();
+            click.set_button(1);
+            let s = self.clone();
+            click.connect_released(move |_, _, _, _| s.play_post());
+            picture.add_controller(click);
+        }
         left.append(&self.online_film(&b, at));
         b.detail.append(&left);
 
@@ -1246,6 +1474,7 @@ impl Explorer {
             side,
             picture,
             play,
+            controls,
             player: None,
             _file: None,
         }));
@@ -1499,10 +1728,8 @@ impl Explorer {
         self.close_post();
         self.go(Page::Online(Feed::Browse));
         if let Some(b) = self.browser() {
-            self.close_pool(&b);
-            b.query.replace(tag.into());
             self.get::<gtk::SearchEntry>("online_search").set_text(tag);
-            self.online_more(&b, true);
+            self.submit_online(&b, tag);
         }
     }
     pub fn find_pool(&self, id: i64) {
@@ -1631,6 +1858,96 @@ impl Explorer {
         });
     }
 
+    fn post_controls(&self, b: &Rc<Browser>) -> viewer::Transport {
+        let controls = viewer::transport();
+        let level = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 5.);
+        level.set_width_request(90);
+        level.update_property(&[gtk::accessible::Property::Label("Volume")]);
+        controls.bar.append(&level);
+        let s = self.clone();
+        controls.play.connect_clicked(move |_| s.play_post());
+        let weak = Rc::downgrade(b);
+        controls.timeline.connect_change_value(move |_, _, to| {
+            if let Some(b) = weak.upgrade()
+                && let Some(p) = b.open.borrow().as_ref().and_then(|d| d.player.as_ref())
+            {
+                p.seek(to);
+            }
+            glib::Propagation::Stop
+        });
+        controls.timeline.set_sensitive(false);
+        viewer::show_time(&controls.timeline, &controls.time, 0., 0.);
+        let s = self.clone();
+        level.connect_change_value(move |_, _, value| {
+            s.configure(|c| {
+                c.volume = value.clamp(0., 100.) as u32;
+                c.muted = false;
+            });
+            glib::Propagation::Stop
+        });
+        let s = self.clone();
+        controls.mute.connect_clicked(move |_| s.toggle_post_mute());
+        let settings = self.settings.borrow();
+        let slider = level;
+        let mute = controls.mute.clone();
+        let update = move |volume: u32, muted: bool| {
+            slider.set_value(if muted { 0. } else { volume as f64 });
+            set_icon(
+                &mute,
+                if muted || volume == 0 {
+                    "muted"
+                } else {
+                    "volume"
+                },
+                if muted { "Unmute (M)" } else { "Mute (M)" },
+            );
+        };
+        update(settings.volume, settings.muted);
+        let (weak, owner) = (Rc::downgrade(b), Rc::downgrade(&self.0));
+        let bar = controls.bar.downgrade();
+        let mut last = (settings.volume, settings.muted);
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            let (Some(b), Some(owner)) = (weak.upgrade(), owner.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            let open = b.open.borrow();
+            let Some(d) = open.as_ref() else {
+                return glib::ControlFlow::Break;
+            };
+            let Some(ui) = d
+                .controls
+                .as_ref()
+                .filter(|ui| Some(&ui.bar) == bar.upgrade().as_ref())
+            else {
+                return glib::ControlFlow::Break;
+            };
+            let c = owner.settings.borrow();
+            if last != (c.volume, c.muted) {
+                last = (c.volume, c.muted);
+                update(c.volume, c.muted);
+                if let Some(p) = &d.player {
+                    p.set_volume(if c.muted { 0 } else { c.volume });
+                }
+            }
+            if let Some(p) = &d.player {
+                let (at, length) = p.progress();
+                ui.timeline.set_sensitive(length > 0.);
+                viewer::show_time(&ui.timeline, &ui.time, at, length);
+            }
+            glib::ControlFlow::Continue
+        });
+        controls
+    }
+
+    fn toggle_post_mute(&self) {
+        self.configure(|c| {
+            c.muted = !c.muted;
+            if !c.muted && c.volume == 0 {
+                c.volume = 10;
+            }
+        });
+    }
+
     /// Load the video or GIF once, then play and pause it.
     fn play_post(&self) {
         let Some(b) = self.browser() else { return };
@@ -1638,7 +1955,16 @@ impl Explorer {
             let open = b.open.borrow();
             let Some(d) = open.as_ref() else { return };
             if let Some(p) = &d.player {
-                return d.play.set_visible(!p.toggle());
+                let playing = p.toggle();
+                d.play.set_visible(!playing);
+                if let Some(ui) = &d.controls {
+                    if playing {
+                        set_icon(&ui.play, "pause", "Pause (Space)");
+                    } else {
+                        set_icon(&ui.play, "play", "Play (Space)");
+                    }
+                }
+                return;
             }
             (d.id, d.play.clone())
         };
@@ -1654,7 +1980,7 @@ impl Explorer {
             return;
         }
         play.set_sensitive(false);
-        self.notice("Loading…");
+        self.show_status();
         let s = self.clone();
         glib::spawn_future_local(async move {
             let url = l.post.url().to_owned();
@@ -1694,14 +2020,25 @@ impl Explorer {
                     ));
                     d._file = Some(file);
                     d.play.set_visible(false);
+                    if let Some(ui) = &d.controls {
+                        set_icon(&ui.play, "pause", "Pause (Space)");
+                    }
                 }
                 Err(e) => s.notice(&e),
             }
+            drop(open);
+            s.show_status();
         });
     }
 
     /// Keys while a page of e621 is shown. None leaves the key to the window.
-    pub fn online_key(&self, key: gdk::Key, control: bool, typing: bool) -> Option<bool> {
+    pub fn online_key(
+        &self,
+        key: gdk::Key,
+        control: bool,
+        shift: bool,
+        typing: bool,
+    ) -> Option<bool> {
         let Page::Online(_) = self.page.get() else {
             return None;
         };
@@ -1718,10 +2055,29 @@ impl Explorer {
             gdk::Key::c | gdk::Key::d if control => return Some(false),
             _ if typing || control || !open => return None,
             gdk::Key::Escape => self.close_post(),
+            gdk::Key::Left
+            | gdk::Key::Right
+            | gdk::Key::a
+            | gdk::Key::A
+            | gdk::Key::d
+            | gdk::Key::D
+                if shift =>
+            {
+                if let Some(p) = b.open.borrow().as_ref().and_then(|d| d.player.as_ref()) {
+                    let back = matches!(key, gdk::Key::Left | gdk::Key::a | gdk::Key::A);
+                    p.seek(p.progress().0 + if back { -5. } else { 5. });
+                }
+            }
+            gdk::Key::m if b.open.borrow().as_ref()?.controls.is_some() => self.toggle_post_mute(),
             gdk::Key::Left | gdk::Key::a | gdk::Key::A => self.step_post(-1),
             gdk::Key::Right | gdk::Key::d | gdk::Key::D => self.step_post(1),
-            gdk::Key::w | gdk::Key::W | gdk::Key::s | gdk::Key::S => {
-                let delta = if matches!(key, gdk::Key::w | gdk::Key::W) {
+            gdk::Key::w
+            | gdk::Key::W
+            | gdk::Key::s
+            | gdk::Key::S
+            | gdk::Key::Up
+            | gdk::Key::Down => {
+                let delta = if matches!(key, gdk::Key::w | gdk::Key::W | gdk::Key::Up) {
                     5
                 } else {
                     -5
@@ -1745,6 +2101,105 @@ impl Explorer {
         }
         Some(true)
     }
+    #[cfg(test)]
+    pub fn exercise_pool_grid(&self) {
+        let b = self.browser().unwrap();
+        let cover = |at| {
+            let item = b
+                .pools
+                .item(at)
+                .and_downcast::<glib::BoxedAnyObject>()
+                .unwrap();
+            item.borrow::<PoolTile>()
+                .cover
+                .as_ref()
+                .map(|l| l.post.id())
+        };
+        assert_eq!(b.order.selected(), POPULAR);
+        b.order.set_selected(0);
+        crate::smoke::pump(4000, || !b.end.get());
+        assert_eq!(cover(0), Some(2));
+        assert_eq!(cover(1), Some(1));
+        assert_eq!(cover(2), None);
+        assert!(b.pool_grid.is_mapped());
+        b.pool_grid.emit_by_name::<()>("activate", &[&0u32]);
+        crate::smoke::pump(2000, || b.store.n_items() == 0);
+        assert_eq!(row_at(&b.store, 0).unwrap().post.id(), 2);
+        assert!(self.online_back());
+        assert_eq!(b.stack.visible_child_name().as_deref(), Some("pools"));
+        assert_eq!(b.pools.n_items(), 4);
+        // Ranked by their posts, without repeating a pool.
+        for at in [1, POPULAR, 6] {
+            b.order.set_selected(at);
+            crate::smoke::pump(4000, || !b.end.get());
+            let ids: Vec<_> = (0..b.pools.n_items())
+                .filter_map(|i| b.pools.item(i).and_downcast::<glib::BoxedAnyObject>())
+                .map(|o| o.borrow::<PoolTile>().pool.id)
+                .collect();
+            assert_eq!(ids, [10, 7]);
+            assert_eq!(cover(0), Some(1));
+        }
+        crate::smoke::shot(self, "pools-hot");
+        b.pool_grid.emit_by_name::<()>("activate", &[&0u32]);
+        assert!(!b.order.is_visible());
+        crate::smoke::pump(2000, || b.store.n_items() == 0);
+        assert!(self.online_back());
+        assert!(b.order.is_visible());
+        assert_eq!(b.order.selected(), 6);
+        // A name search cannot be ranked.
+        self.submit_online(&b, "moon");
+        assert_eq!(b.order.selected(), 0);
+        assert!(!b.order.is_sensitive());
+        crate::smoke::pump(4000, || !b.end.get());
+        assert_eq!(b.pools.n_items(), 4);
+        self.submit_online(&b, "");
+        assert!(b.order.is_sensitive());
+        assert_eq!(b.order.selected(), POPULAR);
+    }
+    #[cfg(test)]
+    pub fn exercise_post_controls(&self) {
+        let browser = self.browser().unwrap();
+        browser.order.set_selected(5);
+        crate::smoke::pump(2000, || browser.store.n_items() == 0);
+        self.open_post_at(0);
+        let play = browser
+            .open
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .controls
+            .as_ref()
+            .unwrap()
+            .play
+            .clone();
+        play.emit_clicked();
+        crate::smoke::pump(4000, || {
+            browser
+                .open
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .player
+                .as_ref()
+                .is_none_or(|p| p.progress().1 == 0.)
+        });
+        play.emit_clicked();
+        let open = browser.open.borrow();
+        let d = open.as_ref().unwrap();
+        assert!(d.play.is_visible());
+        let player = d.player.as_ref().unwrap();
+        assert!(player.progress().1 > 0.);
+        assert!(self.key(gdk::Key::A, gdk::ModifierType::SHIFT_MASK));
+        assert_eq!(player.progress().0, 0.);
+        assert!(self.key(gdk::Key::D, gdk::ModifierType::SHIFT_MASK));
+        assert!(player.progress().0 > 0.9);
+        player.seek(0.5);
+        let muted = self.settings.borrow().muted;
+        d.controls.as_ref().unwrap().mute.emit_clicked();
+        assert_ne!(self.settings.borrow().muted, muted);
+        d.controls.as_ref().unwrap().mute.emit_clicked();
+    }
+
     #[cfg(test)]
     pub fn online_rows(&self) -> u32 {
         self.browser().map_or(0, |b| b.store.n_items())

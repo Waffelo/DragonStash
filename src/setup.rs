@@ -40,7 +40,7 @@ impl Explorer {
             row(
                 &g,
                 "Connect e621",
-                "Downloads your favorites. Needs your username and API key.",
+                "Optional. Connect to download favorites, or import files to use DragonStash offline.",
                 &action("Add account…", |s| s.edit_account(None)),
             );
         }
@@ -129,7 +129,7 @@ impl Explorer {
                 }),
             ),
         );
-        let profile = (0..3).find(|&i| c == c.with_profile(i));
+        let profile = c.profile_index();
         let mut profiles = vec!["Power saver", "Balanced", "Performance"];
         if profile.is_none() {
             profiles.push("Custom");
@@ -149,7 +149,7 @@ impl Explorer {
             ),
         );
         let note = label(
-            "All of this can be changed later in Preferences.",
+            "Change these options later in Preferences. Press F1 for shortcuts or use the main menu to return to setup.",
             &["subtle"],
         );
         note.set_wrap(true);

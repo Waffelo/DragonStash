@@ -250,6 +250,37 @@ impl Explorer {
         if !row.missing {
             self.show_dimensions(&row, parts, 1 + (many > 1) as usize);
         }
+        if let Some(post) = &post {
+            for pool in &self.groups.borrow().pools {
+                let Some(index) = pool.post_ids.iter().position(|&id| id == post.id) else {
+                    continue;
+                };
+                let line = hbox(8);
+                let name = label(&format!("Pool: {}", pool.name), &[]);
+                name.set_hexpand(true);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                line.append(&name);
+                let position = format!("{} of {}", index + 1, pool.post_ids.len());
+                line.append(&label(&position, &["subtle"]));
+                let open = gtk::Button::builder().child(&line).build();
+                let tip = format!("Open pool: {} ({position})", pool.name);
+                open.set_tooltip_text(Some(&tip));
+                open.update_property(&[gtk::accessible::Property::Label(&tip)]);
+                let (s, id, file) = (self.clone(), pool.id, row.id);
+                open.connect_clicked(move |_| {
+                    s.go(Page::Library(View::Pool(id)));
+                    if let Some(at) = s.position(file) {
+                        s.selection.select_item(at, true);
+                        s.get::<gtk::GridView>("grid").scroll_to(
+                            at,
+                            gtk::ListScrollFlags::FOCUS,
+                            None,
+                        );
+                    }
+                });
+                i.facts.append(&open);
+            }
+        }
         if viewing {
             let added = (row.added > 0)
                 .then(|| {

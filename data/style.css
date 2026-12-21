@@ -61,7 +61,8 @@ gridview.rows .check {margin:2px;}
 .fade-in {animation:ds-appear 100ms ease-out;}
 .loading, .waiting {background:@ds_tile;}
 .mascot {color:alpha(@ds_dim,0.45);}
-.pool-list {padding:0 12px 12px;}
+.pool-caption {background:alpha(black,0.78); color:white; padding:6px 8px;}
+.pool-info {color:#D1D1D1; font-size:0.88em;}
 .tank {color:@ds_accent;}
 .wait-text {color:@ds_text; font-size:0.95em;}
 .tile-name {background:alpha(black,0.72); color:white; padding:2px 6px; font-size:0.85em;}
@@ -120,6 +121,14 @@ textview.note {background:@ds_field; border-radius:3px; padding:6px;}
 .account-mark {background:alpha(@ds_accent,0.2); color:@ds_accent; padding:13px; border-radius:3px;}
 .menu-list button {padding:4px 12px 4px 8px; font-weight:normal;}
 .menu-list label {min-height:18px;}
+popover > contents {background:@ds_panel; color:@ds_text; border:1px solid @ds_line; border-radius:3px; box-shadow:none;}
+.filter-picker {padding:6px;}
+.filter-picker .heading {font-weight:bold;}
+.filter-picker entry {background:@ds_field; min-height:30px; box-shadow:none;}
+.filter-picker button {font-weight:normal;}
+.filter-picker button.accent-button {font-weight:bold;}
+.filter-picker button.toggle {min-height:26px;}
+.filter-picker button.toggle:checked {background:alpha(@ds_accent,0.22); outline:1px solid @ds_accent; outline-offset:-1px;}
 .menu-title {color:@ds_dim; padding:6px 10px 2px; font-size:0.9em;}
 
 .viewer {background:@ds_viewer;}
