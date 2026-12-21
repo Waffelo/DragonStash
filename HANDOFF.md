@@ -4,6 +4,10 @@ Updated 2026-12-21. Branch `feat/m5-m6-compact-ui`, not merged or pushed.
 
 ## Start here
 
+- Latest polish: local viewer drag coordinates now stay on the viewport, fixing shaking; Ctrl-scroll zooms around the pointer. e621 post/pool grids use orange single selection, WASD, double-click/Enter/Space to open, and post return restores selection/focus. Starred uses a star. Regression and hidden-window checks cover these interactions.
+- Polish verification: fmt, Clippy, 61 unit tests, full hidden-window tests at 1× and 2×, and `meson compile -C build` passed. `./build/dragonstash` is rebuilt. Compact screenshot comparison passed for the touched viewer/Browse surfaces; existing GTK focus warning remains.
+- User's next feature batch: drag-and-drop imports into the active collection, explicit manual provenance and editable custom metadata, Source filter, then stash deletion with optional automatic-download exclusions. Existing local imports already show “Local import” and support personal tags/notes. Keep download exclusions distinct from the e621 content blacklist; sync currently restores missing favorited files.
+
 - Latest build: `./build/dragonstash`, now a release build (`meson configure build -Dbuildtype=release`). Branding is committed as `7193f66`; the remaining browser, help, preferences and Flatpak work is checkpointed with this handoff. Keep the user's design exports and `temporary/` source artwork out of implementation commits.
 - Last session: memory and speed work (`7bf2fce`). The user said no more optimization for now. Numbers are in the plan's Progress entry. Not checked: the window test at 2×, the user's real stash, live e621, and the mascot on a missing tile by eye.
 - Waiting on the user: how the release build feels with the real stash, mainly searching and leaving and reopening Browse.

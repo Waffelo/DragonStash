@@ -557,6 +557,7 @@ pub struct Viewer {
     pub index: Cell<usize>,
     generation: Cell<u64>,
     zoom: Cell<f64>,
+    zoom_anchor: [Cell<Option<f64>>; 2],
     original: Cell<i32>,
     quality: Cell<i32>,
     settings: Settings,
@@ -800,6 +801,74 @@ impl Viewer {
             z => format!("{:.0}%", z * 100.),
         }
     }
+    #[cfg(test)]
+    pub fn exercise_pan(self: &Rc<Self>) {
+        self.zoom(1.);
+        self.zoom(16.);
+        crate::smoke::pump(300, || false);
+        let drag = [
+            &self.picture.clone().upcast::<gtk::Widget>(),
+            self.scroll.upcast_ref(),
+        ]
+        .into_iter()
+        .find_map(|widget| {
+            widget
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(Result::ok)
+                .find_map(|c| c.downcast::<gtk::GestureDrag>().ok())
+        })
+        .unwrap();
+        let target = drag.widget().unwrap();
+        let point = |x, y| {
+            self.scroll
+                .compute_point(&target, &gtk::graphene::Point::new(x, y))
+                .unwrap()
+        };
+        let h = self.scroll.hadjustment();
+        let v = self.scroll.vadjustment();
+        h.set_value(200.);
+        v.set_value(200.);
+        crate::smoke::pump(100, || false);
+        assert_eq!((h.value(), v.value()), (200., 200.));
+        let start = point(150., 150.);
+        drag.emit_by_name::<()>("drag-begin", &[&(start.x() as f64), &(start.y() as f64)]);
+        for offset in [20., 40., 60.] {
+            let now = point(150. + offset, 150. + offset);
+            drag.emit_by_name::<()>(
+                "drag-update",
+                &[
+                    &((now.x() - start.x()) as f64),
+                    &((now.y() - start.y()) as f64),
+                ],
+            );
+            crate::smoke::pump(100, || false);
+            assert_eq!(
+                (h.value(), v.value()),
+                (200. - offset as f64, 200. - offset as f64),
+                "panning must follow the pointer in stationary viewport coordinates"
+            );
+        }
+        drag.emit_by_name::<()>("drag-end", &[&60f64, &60f64]);
+        let before = self.zoom.get();
+        assert!(!self.wheel_zoom(1., false, 150., 150.));
+        assert_eq!(self.zoom.get(), before);
+        let old_width = self.picture.width() as f64;
+        let old_height = self.picture.height() as f64;
+        let position = (
+            (h.value() + 150.) / old_width,
+            (v.value() + 150.) / old_height,
+        );
+        assert!(self.wheel_zoom(1., true, 150., 150.));
+        crate::smoke::pump(200, || false);
+        assert!(self.zoom.get() < before);
+        assert!((h.value() - (position.0 * self.picture.width() as f64 - 150.)).abs() < 1.);
+        assert!((v.value() - (position.1 * self.picture.height() as f64 - 150.)).abs() < 1.);
+        assert!(self.wheel_zoom(-1., true, 150., 150.));
+        crate::smoke::pump(200, || false);
+        assert!((self.zoom.get() - before).abs() < 0.001);
+        self.zoom(0.);
+    }
     fn resize(&self) {
         let zoom = self.zoom.get();
         if zoom == 0. {
@@ -823,6 +892,9 @@ impl Viewer {
         );
     }
     pub fn zoom(self: &Rc<Self>, factor: f64) {
+        for anchor in &self.zoom_anchor {
+            anchor.set(None);
+        }
         if self.original.get() == 0 {
             return;
         }
@@ -850,6 +922,38 @@ impl Viewer {
         if was_fit && factor > 0. && self.player.borrow().is_none() {
             self.request();
         }
+    }
+    fn wheel_zoom(self: &Rc<Self>, dy: f64, control: bool, x: f64, y: f64) -> bool {
+        if !control || dy == 0. || self.original.get() == 0 {
+            return false;
+        }
+        let Some(p) = self.picture.paintable() else {
+            return false;
+        };
+        let width = p.intrinsic_width().max(1) as f64;
+        let height = p.intrinsic_height().max(1) as f64;
+        let scale =
+            (self.picture.width() as f64 / width).min(self.picture.height() as f64 / height);
+        let old = [width * scale, height * scale];
+        let adjustments = [self.scroll.hadjustment(), self.scroll.vadjustment()];
+        let pointer = [x, y];
+        let position: [f64; 2] = std::array::from_fn(|i| {
+            let a = &adjustments[i];
+            (a.value() + pointer[i] - ((a.page_size() - old[i]) / 2.).max(0.)) / old[i].max(1.)
+        });
+        self.zoom(1.2f64.powf(-dy.clamp(-10., 10.)));
+        let new = [self.picture.width_request(), self.picture.height_request()];
+        for i in 0..2 {
+            let a = &adjustments[i];
+            let extent = new[i] as f64;
+            let value = position[i] * extent - pointer[i] + ((a.page_size() - extent) / 2.).max(0.);
+            if (a.upper() - extent.max(a.page_size())).abs() < 1. {
+                a.set_value(value);
+            } else {
+                self.zoom_anchor[i].set(Some(value));
+            }
+        }
+        true
     }
     fn playable(&self, on: bool) {
         // A GIF only loops, so it has no timeline and no sound.
@@ -1136,6 +1240,7 @@ pub fn show(
         index: Cell::new(index),
         generation: Cell::new(0),
         zoom: Cell::new(0.),
+        zoom_anchor: Default::default(),
         original: Cell::new(0),
         quality: Cell::new(0),
         settings,
@@ -1238,7 +1343,53 @@ pub fn show(
             v.toggle();
         }
     });
-    viewer.picture.add_controller(drag);
+    // The picture moves with the adjustments; gesture offsets must stay in
+    // the stationary viewport's coordinate system.
+    viewer.scroll.add_controller(drag);
+    for (i, adjustment) in [viewer.scroll.hadjustment(), viewer.scroll.vadjustment()]
+        .into_iter()
+        .enumerate()
+    {
+        let weak = Rc::downgrade(&viewer);
+        adjustment.connect_changed(move |a| {
+            if let Some(v) = weak.upgrade()
+                && let Some(value) = v.zoom_anchor[i].take()
+            {
+                a.set_value(value);
+            }
+        });
+    }
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(&viewer);
+    wheel.connect_scroll(move |controller, _, dy| {
+        let Some(v) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let point = controller
+            .current_event()
+            .and_then(|event| event.position())
+            .and_then(|(x, y)| {
+                let native = v.scroll.native()?.upcast::<gtk::Widget>();
+                native.compute_point(&v.scroll, &gtk::graphene::Point::new(x as f32, y as f32))
+            })
+            .unwrap_or_else(|| {
+                gtk::graphene::Point::new(
+                    v.scroll.width() as f32 / 2.,
+                    v.scroll.height() as f32 / 2.,
+                )
+            });
+        v.wheel_zoom(
+            dy,
+            controller
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK),
+            point.x() as f64,
+            point.y() as f64,
+        )
+        .into()
+    });
+    viewer.scroll.add_controller(wheel);
     viewer.picture.set_paintable(seed.as_ref());
     // Wait for a real allocation before choosing decode and strip sizes.
     let weak = Rc::downgrade(&viewer);

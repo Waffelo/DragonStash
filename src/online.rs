@@ -472,11 +472,11 @@ impl Explorer {
         let tile_size =
             gtk::Adjustment::new(self.settings.borrow().tile as f64, 1., 2048., 1., 1., 0.);
         let grid = gtk::GridView::builder()
-            .model(&gtk::NoSelection::new(Some(store.clone())))
+            .model(&gtk::SingleSelection::new(Some(store.clone())))
             .factory(&self.online_factory(Some(&tile_size), false))
             .min_columns(1)
             .max_columns(8)
-            .single_click_activate(true)
+            .single_click_activate(false)
             .tab_behavior(gtk::ListTabBehavior::Item)
             .build();
         grid.update_property(&[gtk::accessible::Property::Label("Posts on e621")]);
@@ -520,11 +520,11 @@ impl Explorer {
         let pools = gio::ListStore::new::<glib::BoxedAnyObject>();
         let pool_size = gtk::Adjustment::new(tile_size.value(), 1., 2048., 1., 1., 0.);
         let pool_grid = gtk::GridView::builder()
-            .model(&gtk::NoSelection::new(Some(pools.clone())))
+            .model(&gtk::SingleSelection::new(Some(pools.clone())))
             .factory(&self.online_factory(Some(&pool_size), true))
             .min_columns(1)
             .max_columns(8)
-            .single_click_activate(true)
+            .single_click_activate(false)
             .tab_behavior(gtk::ListTabBehavior::Item)
             .build();
         pool_grid.update_property(&[gtk::accessible::Property::Label("Pools on e621")]);
@@ -911,6 +911,11 @@ impl Explorer {
             picture.set_content_fit(gtk::ContentFit::Cover);
             frame.add_overlay(&picture);
             let li = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            let check = icon("check");
+            check.add_css_class("check");
+            check.set_halign(gtk::Align::Start);
+            check.set_valign(gtk::Align::Start);
+            check.set_can_target(false);
             if pools {
                 let fallback = icon("list");
                 fallback.set_pixel_size(32);
@@ -919,6 +924,7 @@ impl Explorer {
                 fallback.set_margin_bottom(42);
                 fallback.add_css_class("subtle");
                 frame.add_overlay(&fallback);
+                frame.add_overlay(&check);
                 let caption = vbox(2);
                 caption.add_css_class("pool-caption");
                 caption.set_valign(gtk::Align::End);
@@ -940,9 +946,10 @@ impl Explorer {
             badge.set_valign(gtk::Align::End);
             frame.add_overlay(&badge);
             let state = label("", &["duration"]);
-            state.set_halign(gtk::Align::Start);
+            state.set_halign(gtk::Align::End);
             state.set_valign(gtk::Align::Start);
             frame.add_overlay(&state);
+            frame.add_overlay(&check);
             if list {
                 let row = hbox(12);
                 row.add_css_class("file-row");
@@ -1364,6 +1371,12 @@ impl Explorer {
             clear(&b.detail);
             b.head.set_visible(true);
             b.stack.set_visible_child_name("posts");
+            if let Some(selection) = b.grid.model().and_downcast::<gtk::SingleSelection>()
+                && selection.selected() != gtk::INVALID_LIST_POSITION
+            {
+                b.grid
+                    .scroll_to(selection.selected(), gtk::ListScrollFlags::FOCUS, None);
+            }
             self.chrome();
             self.show_status();
         }
@@ -1385,6 +1398,9 @@ impl Explorer {
         let Some(l) = row_at(&b.store, at) else {
             return;
         };
+        if let Some(selection) = b.grid.model() {
+            selection.select_item(at, true);
+        }
         self.leave_post(&b);
         clear(&b.detail);
         let left = vbox(0);
@@ -2064,7 +2080,58 @@ impl Explorer {
             gdk::Key::F5 => self.online_more(&b, true),
             // These act on the library selection, which is not visible here.
             gdk::Key::c | gdk::Key::d if control => return Some(false),
-            _ if typing || control || !open => return None,
+            _ if typing || control => return None,
+            _ if !open => {
+                if shift {
+                    return None;
+                }
+                let grid = match b.stack.visible_child_name().as_deref() {
+                    Some("posts") => &b.grid,
+                    Some("pools") => &b.pool_grid,
+                    _ => return None,
+                };
+                let selection = grid.model().and_downcast::<gtk::SingleSelection>()?;
+                let count = selection.n_items();
+                if count == 0 {
+                    return None;
+                }
+                let at = selection.selected().min(count - 1);
+                let columns = grid.max_columns();
+                let next = match key {
+                    gdk::Key::w | gdk::Key::W if at >= columns => at - columns,
+                    gdk::Key::s | gdk::Key::S if at / columns < (count - 1) / columns => {
+                        (at + columns).min(count - 1)
+                    }
+                    gdk::Key::a | gdk::Key::A if !at.is_multiple_of(columns) => at - 1,
+                    gdk::Key::d | gdk::Key::D
+                        if !(at + 1).is_multiple_of(columns) && at + 1 < count =>
+                    {
+                        at + 1
+                    }
+                    gdk::Key::w
+                    | gdk::Key::W
+                    | gdk::Key::a
+                    | gdk::Key::A
+                    | gdk::Key::s
+                    | gdk::Key::S
+                    | gdk::Key::d
+                    | gdk::Key::D => at,
+                    gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
+                        let window = self.get::<adw::ApplicationWindow>("window");
+                        if !grid.has_focus()
+                            && !gtk::prelude::GtkWindowExt::focus(&window)
+                                .is_some_and(|w| w.is_ancestor(grid))
+                        {
+                            return None;
+                        }
+                        grid.emit_by_name::<()>("activate", &[&at]);
+                        return Some(true);
+                    }
+                    _ => return None,
+                };
+                selection.set_selected(next);
+                grid.scroll_to(next, gtk::ListScrollFlags::FOCUS, None);
+            }
             gdk::Key::Escape => self.close_post(),
             gdk::Key::Left
             | gdk::Key::Right
@@ -2111,6 +2178,40 @@ impl Explorer {
             _ => return None,
         }
         Some(true)
+    }
+    #[cfg(test)]
+    pub fn exercise_online_selection(&self) {
+        let b = self.browser().unwrap();
+        let selection = b
+            .grid
+            .model()
+            .and_downcast::<gtk::SingleSelection>()
+            .unwrap();
+        assert!(!b.grid.is_single_click_activate());
+        b.grid.grab_focus();
+        let none = gdk::ModifierType::empty();
+        for (key, at) in [
+            (gdk::Key::d, 1),
+            (gdk::Key::d, 1),
+            (gdk::Key::w, 1),
+            (gdk::Key::a, 0),
+            (gdk::Key::s, 0),
+        ] {
+            assert!(self.key(key, none));
+            assert_eq!(selection.selected(), at);
+        }
+        self.get::<gtk::SearchEntry>("online_search").grab_focus();
+        assert!(!self.key(gdk::Key::d, none));
+        assert_eq!(selection.selected(), 0);
+        b.grid.grab_focus();
+        assert!(self.key(gdk::Key::space, none));
+        assert_eq!(b.open.borrow().as_ref().unwrap().at, 0);
+        assert!(self.key(gdk::Key::d, none));
+        assert_eq!(b.open.borrow().as_ref().unwrap().at, 1);
+        assert!(self.key(gdk::Key::Escape, none));
+        assert!(b.open.borrow().is_none());
+        assert_eq!(selection.selected(), 1);
+        assert!(self.key(gdk::Key::a, none));
     }
     #[cfg(test)]
     pub fn exercise_pool_grid(&self) {

@@ -1169,7 +1169,7 @@ pub(super) fn shortcuts() -> gtk::ScrolledWindow {
                 ("Toggle mute", "M"),
                 ("Fit", "0"),
                 ("Actual size", "1"),
-                ("Zoom", "+ −"),
+                ("Zoom", "+ − or Ctrl scroll"),
                 ("Fullscreen", "F11"),
                 ("Return to the grid", "Esc"),
             ][..],

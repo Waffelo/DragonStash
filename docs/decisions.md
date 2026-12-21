@@ -1,5 +1,12 @@
 # Decisions
 
+## 2026-12-21 — Consistent e621 selection
+
+Use GTK single selection and the existing Compact outline/check in online post
+and pool grids. A click selects and a double-click opens, matching the library.
+Keeping single-click activation would prevent selecting a tile without leaving
+the grid. Remote bulk actions are not part of this selection change.
+
 ## 2026-12-21 — Bundle supplied branding
 
 Use the supplied PNGs through GResource and install a 512 px desktop icon.

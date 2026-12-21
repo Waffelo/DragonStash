@@ -368,6 +368,7 @@ fn explorer_smoke() {
     s.open_viewer(2);
     wait();
     shot(&s, "viewer");
+    s.viewer.borrow().clone().unwrap().exercise_pan();
     assert!(s.key(gdk::Key::F1, gdk::ModifierType::empty()));
     shot(&s, "shortcut-help");
     assert!(!s.key(gdk::Key::Right, gdk::ModifierType::empty()));
@@ -671,6 +672,7 @@ fn browse(s: &Explorer, wait: &dyn Fn()) {
         assert_eq!(log.iter().filter(|l| *l == url).count(), 1, "{url}");
     }
     s.close_post();
+    s.exercise_online_selection();
     s.exercise_post_controls();
     shot(s, "online-player");
     s.view_stashed_post(1);

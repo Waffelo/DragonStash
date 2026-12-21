@@ -107,6 +107,13 @@ Measure p50/p95 preview and sharpening latency, frame times, dropped frames, cac
 
 ## Progress
 
+### 2026-12-21 — Viewer and e621 selection polish
+
+- Reproduced the pan feedback in the hidden GTK window: a second pointer move left the image at the previous offset. Moving the drag controller from the moving picture to the stationary viewport fixes it.
+- Added pointer-anchored Ctrl-scroll zoom, retaining ordinary scrolling without Ctrl. e621 post/pool grids reuse the library selection outline/check, WASD navigation and double-click activation. Returning from a post restores focus to its selected tile. Starred now has a stroked star.
+- Hidden window regression checks cover pan coordinates, zoom direction/anchor, unmodified scrolling, grid boundaries, search typing and return selection. Compared 1200 × 820 viewer and Browse captures to Compact. Existing nonfatal GTK focus warning remains.
+- Verification passed: formatting, Clippy, 61 unit tests, full hidden-window smoke at 1× and 2×, and the Meson release rebuild.
+
 ### 2026-12-21 — Memory and speed
 
 - Tag names are stored once, refreshes replace only changed rows, tiles share one mascot picture, and freed memory returns to the system. Leaving Browse frees e621 pictures.

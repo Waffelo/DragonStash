@@ -260,7 +260,7 @@ impl Explorer {
                 Section::Online => {
                     for (feed, name, text) in [
                         (online::Feed::Browse, "search", "Browse"),
-                        (online::Feed::Favorites, "heart", "Starred"),
+                        (online::Feed::Favorites, "star", "Starred"),
                         (online::Feed::Pools, "list", "Browse pools"),
                     ] {
                         self.nav_add(&rows, Page::Online(feed), name, text);
