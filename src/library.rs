@@ -65,11 +65,38 @@ pub struct Item {
     pub note: String,
     pub collections: Vec<i64>,
     pub post: Option<PostInfo>,
+    pub manually_imported: bool,
 }
 
 impl Item {
     pub fn kind(&self) -> Kind {
         kind(&self.path)
+    }
+    pub fn source(&self) -> &str {
+        self.post.as_ref().map_or("local", |p| {
+            p.account.split(':').next().unwrap_or(p.account)
+        })
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ImportReport {
+    pub added: usize,
+    pub existing: usize,
+    pub failed: usize,
+    pub first_error: Option<String>,
+}
+
+impl ImportReport {
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "Import: {} added, {} already in stash, {} failed",
+            self.added, self.existing, self.failed
+        );
+        if let Some(error) = &self.first_error {
+            text.push_str(&format!(". {error}"));
+        }
+        text
     }
 }
 
@@ -116,11 +143,12 @@ pub struct Library {
     file: PathBuf,
     /// False only for an older offline index that cannot be migrated yet.
     organized: bool,
+    imports: bool,
     /// Tag rows already read through this connection.
     names: Mutex<HashMap<i64, u32>>,
 }
 
-type MediaRow = (i64, String, i64, bool, String, Option<String>);
+type MediaRow = (i64, String, i64, bool, String, Option<String>, Option<bool>);
 type PostRow = (i64, i64, String, i64, Option<String>, Option<i64>);
 
 // Prefer a local database for unidentified filesystems too (including FUSE).
@@ -249,6 +277,12 @@ async fn connect(
         )
         .fetch_one(&db)
         .await?;
+    let imports = !offline
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('media') WHERE name='manual')",
+        )
+        .fetch_one(&db)
+        .await?;
     let library = Library {
         has_tags,
         root,
@@ -257,6 +291,7 @@ async fn connect(
         offline,
         file,
         organized,
+        imports,
         names: Default::default(),
     };
     if !offline {
@@ -428,18 +463,70 @@ async fn refresh_tags(
 }
 
 impl Library {
+    #[cfg(test)]
     pub async fn import(&self, files: Vec<PathBuf>) -> Result<()> {
         ensure!(!self.offline, "Stash is offline and read-only");
         for file in files {
             let label = file.display().to_string();
-            self.import_one(file)
+            self.import_one(file, true, None)
                 .await
                 .with_context(|| format!("Import failed for {label}"))?;
         }
         Ok(())
     }
 
-    async fn import_one(&self, file: PathBuf) -> Result<()> {
+    /// UI imports keep going after a bad file. Collection membership and manual
+    /// provenance are committed together, including for duplicate content.
+    pub async fn import_into(
+        &self,
+        files: Vec<PathBuf>,
+        collection: Option<i64>,
+    ) -> Result<ImportReport> {
+        self.writable()?;
+        if let Some(id) = collection {
+            ensure!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM collections WHERE id=?)"
+                )
+                .bind(id)
+                .fetch_one(&self.db)
+                .await?,
+                "The destination collection no longer exists"
+            );
+        }
+        let mut report = ImportReport::default();
+        for file in files {
+            let label = file.display().to_string();
+            let result = async {
+                let path = file.clone();
+                let media =
+                    spawn_blocking(move || path.is_file() && crate::media::size(&path).is_some())
+                        .await?;
+                ensure!(media, "Not a supported image or video");
+                self.import_one(file, true, collection).await
+            }
+            .await;
+            match result {
+                Ok((_, true)) => report.existing += 1,
+                Ok((_, false)) => report.added += 1,
+                Err(e) => {
+                    report.failed += 1;
+                    if report.first_error.is_none() {
+                        report.first_error = Some(format!("{label}: {e:#}"));
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    async fn import_one(
+        &self,
+        file: PathBuf,
+        manual: bool,
+        collection: Option<i64>,
+    ) -> Result<(i64, bool)> {
+        ensure!(!self.offline, "Stash is offline and read-only");
         let root = self.root.clone();
         let remote = self.remote;
         let (source, hash, tags) = spawn_blocking(move || {
@@ -462,6 +549,7 @@ impl Library {
             matches.len() < 2,
             "Path and content belong to different library entries"
         );
+        let mut existing = false;
         if let Some((stored, digest)) = matches.first() {
             ensure!(valid_relative(Path::new(stored)), "Invalid stored path");
             if *digest == hash {
@@ -474,39 +562,55 @@ impl Library {
                 .await??;
                 if let Some(actual) = current {
                     if actual == hash {
-                        refresh_tags(&mut tx, &hash, tags).await?;
-                        tx.commit().await?;
-                        return Ok(());
+                        existing = true;
+                    } else {
+                        // Keep the modified file indexed under its own ID.
+                        let changed =
+                            sqlx::query("UPDATE OR IGNORE media SET sha256 = ? WHERE path = ?")
+                                .bind(actual)
+                                .bind(stored)
+                                .execute(&mut *tx)
+                                .await?;
+                        ensure!(
+                            changed.rows_affected() == 1,
+                            "Changed file duplicates another library entry"
+                        );
                     }
-                    // Keep the modified file indexed under its own ID.
-                    let changed =
-                        sqlx::query("UPDATE OR IGNORE media SET sha256 = ? WHERE path = ?")
-                            .bind(actual)
-                            .bind(stored)
-                            .execute(&mut *tx)
-                            .await?;
-                    ensure!(
-                        changed.rows_affected() == 1,
-                        "Changed file duplicates another library entry"
-                    );
                 }
             }
         }
-        let root = self.root.clone();
-        let expected = hash.clone();
-        spawn_blocking(move || place(root, source, expected, remote)).await??;
-        sqlx::query(
-            "INSERT INTO media(path, sha256, added) VALUES (?, ?, unixepoch())
+        if !existing {
+            let root = self.root.clone();
+            let expected = hash.clone();
+            spawn_blocking(move || place(root, source, expected, remote)).await??;
+            sqlx::query(
+                "INSERT INTO media(path, sha256, added) VALUES (?, ?, unixepoch())
            ON CONFLICT(sha256) DO UPDATE SET path = excluded.path
            ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256",
-        )
-        .bind(path)
-        .bind(&hash)
-        .execute(&mut *tx)
-        .await?;
+            )
+            .bind(path)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await?;
+        }
         refresh_tags(&mut tx, &hash, tags).await?;
+        let id: i64 =
+            sqlx::query_scalar("UPDATE media SET manual=manual OR ? WHERE sha256=? RETURNING id")
+                .bind(manual)
+                .bind(&hash)
+                .fetch_one(&mut *tx)
+                .await?;
+        if let Some(collection) = collection {
+            sqlx::query(
+                "INSERT OR IGNORE INTO collection_media(collection_id,media_id) VALUES(?,?)",
+            )
+            .bind(collection)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
-        Ok(())
+        Ok((id, existing))
     }
 
     #[cfg(test)]
@@ -525,14 +629,17 @@ impl Library {
 
     async fn rows(&self, range: &str, from: i64, limit: i64) -> Result<Vec<Item>> {
         let mut tx = self.db.begin().await?;
-        let columns = if self.organized {
-            "m.id,m.path,m.added,s.media_id IS NOT NULL,coalesce(n.body,''),
-             (SELECT group_concat(collection_id) FROM collection_media c WHERE c.media_id=m.id)
-             FROM media m LEFT JOIN stars s ON s.media_id=m.id LEFT JOIN notes n ON n.media_id=m.id"
+        let (columns, joins) = if self.organized {
+            (
+                "m.id,m.path,m.added,s.media_id IS NOT NULL,coalesce(n.body,''),
+             (SELECT group_concat(collection_id) FROM collection_media c WHERE c.media_id=m.id)",
+                "LEFT JOIN stars s ON s.media_id=m.id LEFT JOIN notes n ON n.media_id=m.id",
+            )
         } else {
-            "m.id,m.path,0,0,'',NULL FROM media m"
+            ("m.id,m.path,0,0,'',NULL", "")
         };
-        let query = format!("SELECT {columns} WHERE {range} LIMIT ?");
+        let manual = if self.imports { "m.manual" } else { "NULL" };
+        let query = format!("SELECT {columns},{manual} FROM media m {joins} WHERE {range} LIMIT ?");
         let rows: Vec<MediaRow> = sqlx::query_as(&query)
             .bind(from)
             .bind(limit)
@@ -610,7 +717,7 @@ impl Library {
             let available = !offline && online(&root, remote);
             let mut folders = HashMap::new();
             rows.into_iter()
-                .map(|(id, name, added, starred, note, groups)| {
+                .map(|(id, name, added, starred, note, groups, manual)| {
                     let path = PathBuf::from(name);
                     ensure!(valid_relative(&path), "Invalid stored path");
                     let found = available
@@ -631,6 +738,7 @@ impl Library {
                             .flat_map(|g| g.split(','))
                             .filter_map(|g| g.parse().ok())
                             .collect(),
+                        manually_imported: manual.unwrap_or(!posts.contains_key(&id)),
                         post: posts.remove(&id),
                     })
                 })
@@ -675,6 +783,89 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_imports_collect_duplicates_and_preserve_edits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("custom.png");
+        let root = temp.path().join("stash");
+        let image =
+            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 24, 24)
+                .context("Test image")?;
+        image.fill(0x584a27ff);
+        image.savev(&source, "png", &[])?;
+        let bad = temp.path().join("broken.png");
+        fs::write(&bad, b"not an image")?;
+        let db = open(&root).await?;
+        let collection = db.add_collection("Custom").await?;
+        let report = db
+            .import_into(vec![bad, source.clone(), source.clone()], Some(collection))
+            .await?;
+        assert_eq!((report.added, report.existing, report.failed), (1, 1, 1));
+        assert!(
+            report
+                .first_error
+                .as_ref()
+                .is_some_and(|e| e.contains("broken.png"))
+        );
+        let row = db.list().await?.remove(0);
+        assert!(row.manually_imported);
+        assert_eq!(row.source(), "local");
+        assert_eq!(row.collections, [collection]);
+        assert_eq!(fs::read(&source)?, fs::read(root.join(&row.path))?);
+        db.tag(&[row.id], "My artwork", true).await?;
+        db.note(row.id, "Commission details").await?;
+        // A provider discovering the same bytes must not erase manual history.
+        db.import_one(source.clone(), false, None).await?;
+        assert!(
+            db.import_into(vec![source.clone()], Some(-1))
+                .await
+                .is_err()
+        );
+        db.db.close().await;
+        let db = open(&root).await?;
+        let rows = db.list().await?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].manually_imported);
+        assert_eq!(rows[0].collections, [collection]);
+        assert_eq!(rows[0].note, "Commission details");
+        assert_eq!(rows[0].tags.list(), [("personal", "my_artwork")]);
+        let other = db.add_collection("Existing files").await?;
+        let report = db.import_into(vec![source], Some(other)).await?;
+        assert_eq!((report.added, report.existing, report.failed), (0, 1, 0));
+        assert!(db.list().await?[0].collections.contains(&other));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_migration_recognizes_existing_provider_links() -> Result<()> {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        for migration in MIGRATIONS.iter().filter(|m| m.version < 8) {
+            sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        }
+        sqlx::raw_sql(
+            "INSERT INTO media(path,sha256) VALUES('local.png',zeroblob(32)),('synced.png',randomblob(32));
+             INSERT INTO sync_runs(id,account) VALUES(1,'e621:fixture');
+             INSERT INTO favorites(account,post_id,record,last_seen) VALUES('e621:fixture',1,'{}',1);
+             INSERT INTO transfers(account,post_id,variant,filename,size,digest,local_hash,status)
+             SELECT 'e621:fixture',1,'original',path,0,'',sha256,'done' FROM media WHERE path='synced.png';"
+        ).execute(&db).await?;
+        sqlx::raw_sql(include_str!("../migrations/0008_imports.sql"))
+            .execute(&db)
+            .await?;
+        let manual: Vec<(String, bool)> =
+            sqlx::query_as("SELECT path,manual FROM media ORDER BY id")
+                .fetch_all(&db)
+                .await?;
+        assert_eq!(
+            manual,
+            [("local.png".into(), true), ("synced.png".into(), false)]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sidecars_persist_by_page_and_refresh_on_duplicate() -> Result<()> {
@@ -792,11 +983,18 @@ mod tests {
         sqlx::query("INSERT INTO media(path, sha256) VALUES ('a.png', zeroblob(32))")
             .execute(&index.db)
             .await?;
+        // An older network index must still open while its share is offline.
+        sqlx::raw_sql(
+            "ALTER TABLE media DROP COLUMN manual; DELETE FROM _sqlx_migrations WHERE version=8;",
+        )
+        .execute(&index.db)
+        .await?;
         index.db.close().await;
         fs::remove_dir(&root)?;
         let offline = connect(locations(root.clone(), &base, mounts)?).await?;
         assert!(!root.exists());
         assert!(offline.list().await?[0].missing);
+        assert!(offline.list().await?[0].manually_imported);
         assert!(
             sqlx::query("DELETE FROM media")
                 .execute(&offline.db)

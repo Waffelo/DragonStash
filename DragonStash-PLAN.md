@@ -107,6 +107,13 @@ Measure p50/p95 preview and sharpening latency, frame times, dropped frames, cac
 
 ## Progress
 
+### 2026-12-21 — Manual imports and source filtering
+
+- Window drops and the import dialog add files to the active collection; duplicate drops collect the existing entry. Invalid files are reported without stopping later imports. External originals stay in place.
+- Migration 0008 records manual import history independently of provider links, with read-only fallback for older offline indexes. Inspector reuses its fact rows to show the import method and its existing personal-tag/note editors for custom media.
+- Added Source to the existing filter picker and `source:` search syntax with exclusion support. Provider identifiers are discovered from the stash; no plugin implementation was introduced.
+- Tests cover migration, older offline indexes, duplicate collection membership, partial failures, persistent local edits, automatic/manual import distinction, and actual GTK drop-controller dispatch with local fixtures.
+
 ### 2026-12-21 — Viewer and e621 selection polish
 
 - Reproduced the pan feedback in the hidden GTK window: a second pointer move left the image at the previous offset. Moving the drag controller from the moving picture to the stationary viewport fixes it.

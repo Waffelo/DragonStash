@@ -100,7 +100,7 @@ enum Event {
     Start,
     Page(Vec<Item>),
     Index(search::Index, Groups),
-    Done(Option<String>),
+    Done(Result<Option<String>, String>),
 }
 
 fn avatars(
@@ -185,6 +185,10 @@ impl Explorer {
 
     fn load(&self, root: PathBuf, files: Vec<PathBuf>) {
         let again = self.root.borrow().as_ref() == Some(&root);
+        let collection = match self.page.get() {
+            Page::Library(View::Collection(id)) if again => Some(id),
+            _ => None,
+        };
         self.busy(true);
         self.say("Reading stash…");
         let (tx, rx) = async_channel::bounded(3);
@@ -193,16 +197,18 @@ impl Explorer {
         // screen and later rows only join at the end.
         let oldest = self.settings.borrow().sort == 1;
         std::thread::spawn(move || {
-            let run = || -> anyhow::Result<()> {
+            let run = || -> anyhow::Result<Option<String>> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .max_blocking_threads(2)
                     .build()?;
                 let db = runtime.block_on(library::open(&path))?;
                 let result = if files.is_empty() {
-                    Ok(())
+                    Ok(None)
                 } else {
-                    runtime.block_on(db.import(files))
+                    runtime
+                        .block_on(db.import_into(files, collection))
+                        .map(|r| Some(r.summary()))
                 };
                 let mut index = search::Index::default();
                 let mut from = if oldest { 0 } else { i64::MAX };
@@ -228,7 +234,7 @@ impl Explorer {
                 tx.send_blocking(Event::Index(index, facts))?;
                 result
             };
-            let _ = tx.send_blocking(Event::Done(run().err().map(|e| format!("{e:#}"))));
+            let _ = tx.send_blocking(Event::Done(run().map_err(|e| format!("{e:#}"))));
         });
         let s = self.clone();
         glib::spawn_future_local(async move {
@@ -295,10 +301,11 @@ impl Explorer {
                             );
                         }
                     }
-                    Event::Done(err) => {
+                    Event::Done(result) => {
                         s.say("");
-                        if let Some(e) = err {
-                            s.notice(&e);
+                        match result {
+                            Ok(Some(text)) | Err(text) => s.notice(&text),
+                            Ok(None) => {}
                         }
                         break;
                     }
@@ -814,6 +821,9 @@ impl Explorer {
                 gio::Cancellable::NONE,
                 move |res| {
                     if let Ok(files) = res {
+                        if !s.exclusive() {
+                            return;
+                        }
                         s.load(
                             root,
                             files
@@ -824,6 +834,29 @@ impl Explorer {
                     }
                 },
             );
+    }
+    fn drop_files(&self, files: &gdk::FileList) -> bool {
+        let Some(root) = self.root.borrow().clone() else {
+            self.notice("Choose or create a stash before dropping files");
+            return false;
+        };
+        if !self.exclusive() {
+            return false;
+        }
+        let Some(paths) = files
+            .files()
+            .iter()
+            .map(gio::File::path)
+            .collect::<Option<Vec<_>>>()
+        else {
+            self.notice("Drop local image or video files");
+            return false;
+        };
+        if paths.is_empty() {
+            return false;
+        }
+        self.load(root, paths);
+        true
     }
     fn main_menu(&self) -> Vec<Choice> {
         let act = |f: fn(&Explorer)| -> Box<dyn Fn()> {
@@ -1180,6 +1213,14 @@ impl Explorer {
         let s = self.clone();
         keys.connect_key_pressed(move |_, key, _, mods| s.key(key, mods).into());
         window.add_controller(keys);
+        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let s = self.clone();
+        drop.connect_drop(move |_, value, _, _| {
+            value
+                .get::<gdk::FileList>()
+                .is_ok_and(|files| s.drop_files(&files))
+        });
+        window.add_controller(drop);
         let s = self.clone();
         window.connect_fullscreened_notify(move |_| s.chrome());
         let s = self.clone();

@@ -12,9 +12,11 @@ Install Rust with Cargo, GTK 4.14+, Libadwaita 1.7+, development headers, pkg-co
 cargo run --locked
 ```
 
-Choose a folder for your stash, then **Import files** from the main menu. Files already inside the stash stay in place. External files are copied to its root and identical content is skipped. Categorized tags in an adjacent `name.json` or `name.png.json` are imported too, for example `{"tags":{"artist":["example"],"general":["sky"]}}`.
+Choose a folder for your stash, then **Import files** from the main menu or drop images and videos onto the window. When a collection is open, imported files join that collection, including files already in the stash. Files already inside the stash stay in place; external files are copied to its root. Identical content is reused. The status bar reports added, existing and failed files; a bad file does not stop the rest.
 
-Search with `sky -rain`, `tag:sky`, `file:Summit`, `id:4821930`, `type:gif` or `rating:s`. Select several files with Ctrl or Shift to favorite, tag or collect them together. Right-click a file, collection or saved search for more actions. Favorites, personal tags, notes and collections are local and are never changed by a sync.
+The inspector marks manual imports and lets you add personal tags and notes, including to files with no e621 post. Categorized tags in an adjacent `name.json` or `name.png.json` are imported too, for example `{"tags":{"artist":["example"],"general":["sky"]}}`.
+
+Search with `sky -rain`, `tag:sky`, `file:Summit`, `id:4821930`, `type:gif`, `rating:s` or `source:local`. The filter picker includes **Source**; use `source:e621` or `-source:e621` to include or exclude linked e621 files. Source is separate from import method: manually importing an already-linked e621 file keeps its e621 origin. Select several files with Ctrl or Shift to favorite, tag or collect them together. Right-click a file, collection or saved search for more actions. Favorites, personal tags, notes and collections are local and are never changed by a sync.
 
 Use **W/A/S/D** to move around the library or e621 grid. Click to select; double-click or press Enter or Space to open the viewer. There, **A/D** steps between files, **W/S** adjusts volume and **Space** plays or pauses. In the local viewer, **Ctrl + scroll** zooms around the pointer; drag to pan a zoomed image. GIFs start automatically. Click a sidebar heading to collapse it or use its **…** menu to move it.
 

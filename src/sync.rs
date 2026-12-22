@@ -914,7 +914,7 @@ impl Library {
                     Some(path) => path,
                     None => copy_verified(&self.root, p, asset, &name, stop, &report).await?,
                 };
-                self.import(vec![path.clone()]).await?;
+                self.import_one(path.clone(), false, None).await?;
                 let hash = fingerprint(&path)?;
                 let mut tx = self.db.begin().await?;
                 refresh_tags(&mut tx,&hash,Some(post.normalized_tags()?)).await?;
@@ -1434,6 +1434,7 @@ mod tests {
         db.transfer(&p, &o, &stop, |_| {}).await?;
         assert!(dir.path().join("metadata/6.json").is_file());
         let id = db.list().await?[0].id;
+        assert!(!db.list().await?[0].manually_imported);
         db.tag(&[id], "mine", true).await?;
         db.note(id, "note").await?;
         // Quick scans add posts and never conclude that others vanished.
@@ -1583,6 +1584,14 @@ mod tests {
             r#"{"tags":{"general":["mine"]}}"#,
         )?;
         db.import(vec![own.clone()]).await?;
+        assert!(
+            db.list()
+                .await?
+                .iter()
+                .find(|r| r.path == Path::new("own.png"))
+                .unwrap()
+                .manually_imported
+        );
 
         let target = dir.path().join("6 - A_B.png");
         let id = db.list().await?[0].id;

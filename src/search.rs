@@ -9,7 +9,7 @@ use adw::prelude::*;
 use gtk::{gdk, glib};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::Bound,
     path::Path,
     rc::Rc,
@@ -23,6 +23,7 @@ enum Scope {
     Type,
     Rating,
     Post,
+    Source,
 }
 
 struct Term {
@@ -49,6 +50,8 @@ fn parse(token: &str) -> Option<Term> {
         (Scope::Type, kind)
     } else if let Some(rating) = body.strip_prefix("rating:") {
         (Scope::Rating, rating)
+    } else if let Some(source) = body.strip_prefix("source:") {
+        (Scope::Source, source)
     } else if let Some(post) = body.strip_prefix("id:").or(body.strip_prefix('#')) {
         (Scope::Post, post)
     } else {
@@ -102,6 +105,7 @@ pub fn predicate(query: &str) -> impl Fn(&Item) -> bool + use<> {
                 Scope::Tag => tag(),
                 Scope::File => file(),
                 Scope::Post => post(),
+                Scope::Source => item.source().eq_ignore_ascii_case(&term.value),
                 Scope::Type => {
                     term.value
                         == match item.kind() {
@@ -127,7 +131,7 @@ struct Known {
 }
 // Sorted by tag name for logarithmic prefix lookup on each search change.
 #[derive(Default)]
-pub struct Index(BTreeMap<&'static str, Known>);
+pub struct Index(BTreeMap<&'static str, Known>, BTreeSet<String>);
 
 impl Index {
     /// Common tags first, including matches in the middle of a name.
@@ -155,6 +159,8 @@ impl Index {
     }
 
     pub fn add(&mut self, items: &[Item]) {
+        self.1
+            .extend(items.iter().map(|item| item.source().to_owned()));
         for (group, name, files) in tags::count(items.iter().map(|i| &i.tags)) {
             self.adjust(group, name, files as isize);
         }
@@ -206,6 +212,7 @@ fn finish(counts: &Index, text: &str) -> Option<String> {
         Scope::Type => "type:",
         Scope::Rating => "rating:",
         Scope::Post => "id:",
+        Scope::Source => "source:",
     };
     let minus = if t.exclude { "-" } else { "" };
     Some(format!("{minus}{scope}{}", t.value))
@@ -368,6 +375,60 @@ impl Search {
             choices.append(&choice);
         }
         body.append(&choices);
+        let sources = hbox(8);
+        sources.append(&label("Source", &["subtle"]));
+        let mut values = vec![String::new(), "local".into(), "e621".into()];
+        values.extend(
+            self.counts
+                .borrow()
+                .1
+                .iter()
+                .filter(|s| !matches!(s.as_str(), "local" | "e621"))
+                .cloned(),
+        );
+        let active = self
+            .tokens
+            .borrow()
+            .iter()
+            .find_map(|t| t.strip_prefix("source:").map(str::to_owned));
+        if let Some(source) = &active
+            && !values.contains(source)
+        {
+            values.push(source.clone());
+        }
+        let names: Vec<_> = values
+            .iter()
+            .map(|s| match s.as_str() {
+                "" => "All sources",
+                "local" => "Local imports",
+                other => other,
+            })
+            .collect();
+        let choice = gtk::DropDown::from_strings(&names);
+        choice.set_hexpand(true);
+        choice.set_tooltip_text(Some("Filter by media origin"));
+        choice.update_property(&[gtk::accessible::Property::Label("Source")]);
+        choice.set_selected(
+            active
+                .as_ref()
+                .and_then(|s| values.iter().position(|v| v == s))
+                .unwrap_or(0) as u32,
+        );
+        let s = self.clone();
+        choice.connect_selected_notify(move |d| {
+            let Some(value) = values.get(d.selected() as usize) else {
+                return;
+            };
+            let mut tokens = s.tokens.borrow_mut();
+            tokens.retain(|t| !t.trim_start_matches('-').starts_with("source:"));
+            if !value.is_empty() {
+                push(&mut tokens, format!("source:{value}"));
+            }
+            drop(tokens);
+            s.show();
+        });
+        sources.append(&choice);
+        body.append(&sources);
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let row = hbox(8);
         let heading = label("Tags in your stash", &["heading"]);
@@ -802,6 +863,39 @@ mod tests {
             tags: tags.iter().map(|name| ("general", *name)).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn source_is_independent_of_manual_import_and_accepts_new_providers() {
+        let local = item("drawing.png", &["dragon"]);
+        let remote = Item {
+            manually_imported: true,
+            post: Some(crate::library::PostInfo {
+                account: "e621:fixture",
+                ..Default::default()
+            }),
+            ..local.clone()
+        };
+        assert!(predicate("source:local tag:dragon")(&local));
+        assert!(!predicate("source:local")(&remote));
+        assert!(predicate("SOURCE:E621 -source:local")(&remote));
+        assert!(!predicate("-source:e621")(&remote));
+        let future = Item {
+            post: Some(crate::library::PostInfo {
+                account: "example:account",
+                ..Default::default()
+            }),
+            ..local
+        };
+        assert!(predicate("source:example")(&future));
+        let mut index = Index::default();
+        index.add(&[remote, future]);
+        assert!(index.1.contains("example"));
+        assert_eq!(
+            finish(&index, "SOURCE:EXAMPLE").as_deref(),
+            Some("source:example")
+        );
+        assert!(suggestions(&index, "source:e").is_empty());
     }
 
     #[test]

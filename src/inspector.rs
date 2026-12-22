@@ -102,6 +102,7 @@ impl Inspector {
             .placeholder_text("Personal tag")
             .visible(false)
             .build();
+        entry.update_property(&[gtk::accessible::Property::Label("Personal tag")]);
         foot.append(&add);
         foot.append(&entry);
         root.append(&foot);
@@ -281,6 +282,15 @@ impl Explorer {
                 i.facts.append(&open);
             }
         }
+        if row.manually_imported {
+            let r = hbox(12);
+            r.append(&label("Import method", &["subtle"]));
+            let value = label("Manual", &[]);
+            value.set_hexpand(true);
+            value.set_xalign(1.);
+            r.append(&value);
+            i.facts.append(&r);
+        }
         if viewing {
             let added = (row.added > 0)
                 .then(|| {
@@ -298,9 +308,12 @@ impl Explorer {
                 ("Score", score.map_or("–".into(), |n| format!("{n:+}"))),
                 (
                     "Source",
-                    post.as_ref().map_or("Local import".into(), |p| {
-                        p.account.split(':').next().unwrap_or_default().to_owned()
-                    }),
+                    if row.source() == "local" {
+                        "Local import"
+                    } else {
+                        row.source()
+                    }
+                    .into(),
                 ),
             ] {
                 let r = hbox(12);

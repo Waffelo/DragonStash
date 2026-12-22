@@ -549,8 +549,148 @@ fn explorer_smoke() {
     wait();
     assert_eq!(s.page.get(), Page::Library(View::All));
     assert_eq!(s.model.n_items(), 306);
+    dropped_imports(&s, dir.path(), &wait);
     window.close();
     PROBLEMS.with_borrow(|p| assert!(p.is_empty(), "{}", p.join("\n")));
+}
+
+fn dropped_imports(s: &Explorer, dir: &Path, wait: &dyn Fn()) {
+    let source = dir.join("custom-drop.png");
+    let image =
+        gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 256, 256).unwrap();
+    image.fill(0x584a27ff);
+    image.savev(&source, "png", &[]).unwrap();
+    let bad = dir.join("bad-drop.png");
+    std::fs::write(&bad, b"not an image").unwrap();
+    let window = s.get::<adw::ApplicationWindow>("window");
+    let target = window
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .filter_map(Result::ok)
+        .find_map(|o| o.downcast::<gtk::DropTarget>().ok())
+        .unwrap();
+    let drop = |files: &[gio::File]| {
+        let value = glib::BoxedValue(gdk::FileList::from_array(files).to_value());
+        target.emit_by_name::<bool>("drop", &[&value, &0f64, &0f64])
+    };
+    assert!(!drop(&[gio::File::for_uri(
+        "https://example.invalid/image.png"
+    )]));
+    s.busy(true);
+    assert!(!drop(&[gio::File::for_path(&source)]));
+    s.busy(false);
+    assert!(drop(&[gio::File::for_path(&source)]));
+    wait();
+    assert_eq!(s.model.n_items(), 307);
+    let at = (0..s.filtered.n_items())
+        .find(|&at| s.at(at).unwrap().path == Path::new("custom-drop.png"))
+        .unwrap();
+    s.selection.select_item(at, true);
+    wait();
+    let id = s.at(at).unwrap().id;
+    assert!(s.at(at).unwrap().manually_imported);
+    let mut widgets = vec![];
+    controls(&s.get::<gtk::Box>("inspector").upcast(), &mut widgets);
+    let add = widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::Button>())
+        .find(|b| text_inside(b.upcast_ref()).as_deref() == Some("Add personal tag"))
+        .unwrap();
+    add.emit_clicked();
+    widgets.clear();
+    controls(&s.get::<gtk::Box>("inspector").upcast(), &mut widgets);
+    let entry = widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+        .find(|e| e.placeholder_text().as_deref() == Some("Personal tag"))
+        .unwrap();
+    entry.set_text("Custom Artwork");
+    entry.emit_activate();
+    wait();
+    let note = widgets
+        .iter()
+        .find_map(|w| w.downcast_ref::<gtk::TextView>())
+        .unwrap();
+    note.buffer().set_text("Drawn by hand");
+    s.save_note();
+    wait();
+    s.change_groups(async |db| db.add_collection("Dropped files").await.map(|_| ()));
+    wait();
+    let collection = s
+        .groups
+        .borrow()
+        .collections
+        .iter()
+        .find(|c| c.name == "Dropped files")
+        .unwrap()
+        .id;
+    s.go(Page::Library(View::Collection(collection)));
+    assert!(drop(&[
+        gio::File::for_path(&bad),
+        gio::File::for_path(&source)
+    ]));
+    wait();
+    assert_eq!(s.page.get(), Page::Library(View::Collection(collection)));
+    assert_eq!(s.filtered.n_items(), 1);
+    let row = s.at(0).unwrap();
+    assert_eq!(row.id, id);
+    assert_eq!(row.note, "Drawn by hand");
+    assert!(row.tags.list().contains(&("personal", "custom_artwork")));
+    assert!(
+        s.notice
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .contains("0 added, 1 already in stash, 1 failed")
+    );
+    shot(s, "imported-collection");
+    s.get::<gtk::Button>("filter_help").emit_clicked();
+    pump(200, || false);
+    let pop = s
+        .get::<gtk::Button>("filter_help")
+        .last_child()
+        .and_downcast::<gtk::Popover>()
+        .unwrap();
+    widgets.clear();
+    controls(pop.upcast_ref(), &mut widgets);
+    let source_filter = widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::DropDown>())
+        .find(|d| d.tooltip_text().as_deref() == Some("Filter by media origin"))
+        .unwrap();
+    source_filter.set_selected(2);
+    assert_eq!(s.filtered.n_items(), 0);
+    assert_eq!(s.search.query(), "source:e621");
+    source_filter.set_selected(1);
+    assert_eq!(s.filtered.n_items(), 1);
+    assert_eq!(s.search.query(), "source:local");
+    snapshot(&pop, "source-filter");
+    snapshot(&window, "source-filter-window");
+    s.configure(|c| c.theme = 1);
+    snapshot(&pop, "source-filter-light");
+    s.configure(|c| c.theme = 0);
+    pop.popdown();
+    pump(200, || false);
+    window.set_default_size(720, 820);
+    pump(200, || false);
+    s.get::<gtk::Button>("filter_help").emit_clicked();
+    pump(200, || false);
+    let pop = s
+        .get::<gtk::Button>("filter_help")
+        .last_child()
+        .and_downcast::<gtk::Popover>()
+        .unwrap();
+    snapshot(&pop, "source-filter-narrow");
+    snapshot(&window, "imported-narrow");
+    pop.popdown();
+    window.set_default_size(1200, 820);
+    pump(200, || false);
+    audit(s, "source-filter-closed");
+    s.refresh();
+    wait();
+    assert_eq!(s.filtered.n_items(), 1);
+    assert!(s.at(0).unwrap().manually_imported);
+    s.search.set_query("");
 }
 
 /// A downloaded pool is read in its own order, whatever the grid's sort is.
